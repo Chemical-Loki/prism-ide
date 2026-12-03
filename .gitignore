@@ -1,0 +1,8 @@
+backend/venv/
+backend/models/*.gguf
+backend/chrome_session/
+extension/node_modules/
+extension/out/
+__pycache__/
+*.pyc
+.env
