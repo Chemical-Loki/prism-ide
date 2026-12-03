@@ -1,149 +1,114 @@
 import os
+import re
+import subprocess
 import sys
-import time
+import tempfile
 import httpx
 
 API_URL = "http://127.0.0.1:8000/slice"
 
-SAMPLES = [
-    {
-        "label": "Python (Unified Tree-Sitter)",
-        "filename": "service.py",
-        "line": 14,
-        "error_line": None,
-        "code": (
-            "import os\nimport json\nfrom typing import List\n\n"
-            "def unused_cleanup(paths: List[str]) -> None:\n"
-            "    for p in paths:\n"
-            "        if os.path.exists(p):\n"
-            "            os.remove(p)\n\n"
-            "def calculate_invoice_total(items: List[dict], tax_rate: float) -> float:\n"
-            "    subtotal = sum(item['price'] * item['qty'] for item in items)\n"
-            "    discount = subtotal * 0.10 if subtotal > 100 else 0.0\n"
-            "    taxed = (subtotal - discount) * (1 + tax_rate)\n"
-            "    return round(taxed, 2)\n\n"
-            "def format_receipt(total: float) -> str:\n"
-            "    return f'Total Due: ${total:.2f}'\n"
-        ),
-    },
-    {
-        "label": "JavaScript (Unified Tree-Sitter)",
-        "filename": "app.js",
-        "line": 11,
-        "error_line": None,
-        "code": (
-            "import express from 'express';\nimport cors from 'cors';\n\n"
-            "function logMiddleware(req, res, next) {\n"
-            "  console.log(req.method, req.url);\n"
-            "  next();\n"
-            "}\n\n"
-            "function calculateDiscount(price, pct) {\n"
-            "  const clamped = Math.min(Math.max(pct, 0), 100);\n"
-            "  const discount = price * (clamped / 100);\n"
-            "  return Number((price - discount).toFixed(2));\n"
-            "}\n"
-        ),
-    },
-    {
-        "label": "HTML (Unified Tree-Sitter)",
-        "filename": "index.html",
-        "line": 9,
-        "error_line": None,
-        "code": (
-            "<header class=\"navbar\">\n"
-            "  <a href=\"/\">PrismIDE</a>\n"
-            "</header>\n\n"
-            "<section id=\"checkout-form\">\n"
-            "  <h2>Complete Order</h2>\n"
-            "  <form action=\"/pay\" method=\"POST\">\n"
-            "    <input type=\"email\" name=\"email\" required />\n"
-            "    <button type=\"submit\">Pay Now</button>\n"
-            "  </form>\n"
-            "</section>\n\n"
-            "<footer>Copyright 2026</footer>\n"
-        ),
-    },
-    {
-        "label": "CSS (Unified Tree-Sitter)",
-        "filename": "styles.css",
-        "line": 8,
-        "error_line": None,
-        "code": (
-            "body {\n  margin: 0;\n  font-family: sans-serif;\n}\n\n"
-            ".btn-primary {\n"
-            "  background-color: #2563eb;\n"
-            "  color: #ffffff;\n"
-            "  padding: 10px 18px;\n"
-            "  border-radius: 6px;\n"
-            "}\n\n"
-            ".footer-note {\n  font-size: 12px;\n  color: #6b7280;\n}\n"
-        ),
-    },
-    {
-        "label": "No-Cursor Skeleton Mode (Unified Tree-Sitter)",
-        "filename": "ast_slicer.py",
-        "line": None,
-        "error_line": None,
-        "code": open("ast_slicer.py", "r", encoding="utf-8").read() if os.path.exists("ast_slicer.py") else "def demo():\n    pass\n",
-    },
-]
+TAX_UTILS_CODE = """def get_base_rate(region: str) -> float:
+    rates = {"IN": 0.18, "US": 0.08}
+    return rates.get(region, 0.0)
+
+def compute_tax(amount: float, region: str, split_count: int) -> float:
+    rate = get_base_rate(region)
+    # Intentional bug on line 7: ZeroDivisionError when split_count == 0
+    per_share_tax = (amount * rate) / split_count
+    return round(per_share_tax, 2)
+"""
+
+ORDER_APP_CODE = """from tax_utils import compute_tax
+
+def format_banner(title: str) -> str:
+    return f"=== {title} ==="
+
+def process_checkout(cart_total: float, region: str) -> dict:
+    # Calls imported user-defined module tax_utils.py
+    tax = compute_tax(cart_total, region, split_count=0)
+    return {"subtotal": cart_total, "tax": tax, "grand_total": cart_total + tax}
+
+if __name__ == "__main__":
+    print(process_checkout(500.0, "IN"))
+"""
 
 
-def test_payload(
-    client: httpx.Client,
-    label: str,
-    filename: str,
-    line: int | None,
-    code: str,
-    error_line: int | None = None,
-) -> None:
-    t0 = time.perf_counter()
-    res = client.post(
-        API_URL,
-        json={"filename": filename, "line": line, "error_line": error_line, "code": code},
-    )
-    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
-    res.raise_for_status()
-    data = res.json()
-
-    print(f"\n{'=' * 65}")
-    print(f"TEST   : {label} ({filename} | line={line}, error_line={error_line})")
-    print(f"MODE   : {data['mode']} | SYMBOL: {data['target_symbol']} | LATENCY: {elapsed_ms} ms")
-    print(f"TOKENS : {data['raw_tokens']} -> {data['sliced_tokens']} (-{data['reduction_pct']}%)")
-    print(f"{'-' * 65}")
-    print(data["sliced_code"])
+def parse_project_frames(traceback_text: str, project_dir: str) -> list[tuple[str, int]]:
+    """Extracts (filepath, line_no) for files inside the user's project directory."""
+    matches = re.findall(r'File "([^"]+)", line (\d+)', traceback_text)
+    project_frames = []
+    norm_root = os.path.normcase(os.path.abspath(project_dir))
+    for filepath, line_str in matches:
+        abs_path = os.path.normcase(os.path.abspath(filepath))
+        if abs_path.startswith(norm_root) and os.path.exists(filepath):
+            project_frames.append((filepath, int(line_str)))
+    return project_frames
 
 
-def main() -> None:
-    try:
+def run_cross_file_test() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tax_path = os.path.join(tmpdir, "tax_utils.py")
+        app_path = os.path.join(tmpdir, "order_app.py")
+
+        with open(tax_path, "w", encoding="utf-8") as f:
+            f.write(TAX_UTILS_CODE)
+        with open(app_path, "w", encoding="utf-8") as f:
+            f.write(ORDER_APP_CODE)
+
+        # 1. Execute order_app.py to capture the real cross-file traceback
+        proc = subprocess.run(
+            [sys.executable, app_path],
+            cwd=tmpdir,
+            capture_output=True,
+            text=True,
+        )
+
+        print("=== REAL TERMINAL TRACEBACK ===")
+        print(proc.stderr.strip())
+
+        # 2. Extract project frames: frame[0] is caller (order_app.py), frame[-1] is root cause (tax_utils.py)
+        frames = parse_project_frames(proc.stderr, tmpdir)
+        if not frames:
+            print("No project frames detected.")
+            return
+
+        root_file, root_line = frames[-1]
+        caller_file, caller_line = frames[0]
+
+        print(f"\nDetected Caller Frame    : {os.path.basename(caller_file)} (line {caller_line})")
+        print(f"Detected Root Cause File : {os.path.basename(root_file)} (line {root_line})")
+
+        # 3. Slice both files via PrismIDE /slice (min_slice_tokens=0 to demonstrate symbol isolation)
         with httpx.Client(timeout=10.0) as client:
-            if len(sys.argv) >= 2:
-                filepath = sys.argv[1]
-                line = int(sys.argv[2]) if len(sys.argv) >= 3 and sys.argv[2].lower() != "none" else None
-                error_line = int(sys.argv[3]) if len(sys.argv) >= 4 else None
-                with open(filepath, "r", encoding="utf-8") as f:
-                    code = f.read()
-                test_payload(
-                    client,
-                    f"Real File: {os.path.basename(filepath)}",
-                    filepath,
-                    line,
-                    code,
-                    error_line=error_line,
-                )
-            else:
-                for sample in SAMPLES:
-                    test_payload(
-                        client,
-                        sample["label"],
-                        sample["filename"],
-                        sample["line"],
-                        sample["code"],
-                        error_line=sample["error_line"],
-                    )
-    except httpx.ConnectError:
-        print("ERROR: Could not connect to http://127.0.0.1:8000. Make sure Uvicorn is running first.")
+            root_code = open(root_file, "r", encoding="utf-8").read()
+            root_slice = client.post(
+                API_URL,
+                json={
+                    "filename": os.path.basename(root_file),
+                    "line": 1,  # Even if cursor was at line 1
+                    "error_line": root_line,
+                    "min_slice_tokens": 0,
+                    "code": root_code,
+                },
+            ).json()
+
+            caller_code = open(caller_file, "r", encoding="utf-8").read()
+            caller_slice = client.post(
+                API_URL,
+                json={
+                    "filename": os.path.basename(caller_file),
+                    "line": caller_line,
+                    "min_slice_tokens": 0,
+                    "code": caller_code,
+                },
+            ).json()
+
+        print(f"\n=== ROOT CAUSE SLICE ({os.path.basename(root_file)} -> {root_slice['target_symbol']}) ===")
+        print(root_slice["sliced_code"])
+
+        print(f"\n=== CALLER CONTEXT SLICE ({os.path.basename(caller_file)} -> {caller_slice['target_symbol']}) ===")
+        print(caller_slice["sliced_code"])
 
 
 if __name__ == "__main__":
-    main()
+    run_cross_file_test()
