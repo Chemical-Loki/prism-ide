@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+pydantic
+tiktoken
+llama-cpp-python
+playwright
+httpx
+python-dotenv
