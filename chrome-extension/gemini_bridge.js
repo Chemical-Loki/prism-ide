@@ -1,0 +1,203 @@
+const BACKEND_URL = "http://127.0.0.1:8000";
+let isBusy = false;
+
+console.log("[PrismIDE] Gemini DOM bridge active (dynamic model discovery enabled).");
+
+function findPromptEditor() {
+  return (
+    document.querySelector('div.ql-editor[contenteditable="true"]') ||
+    document.querySelector('rich-textarea div[contenteditable="true"]') ||
+    document.querySelector('div[contenteditable="true"][role="textbox"]')
+  );
+}
+
+function findSendButton() {
+  return (
+    document.querySelector('button[aria-label*="Send"]') ||
+    document.querySelector("button.send-button") ||
+    document.querySelector('button[data-test-id="send-button"]')
+  );
+}
+
+function findModelPickerButton() {
+  const container =
+    document.querySelector("input-area-v2, .input-area-container") || document;
+  return (
+    container.querySelector('button[aria-haspopup="menu"]') ||
+    container.querySelector('button[aria-label*="model" i]') ||
+    container.querySelector(".model-picker-button, [data-test-id*='model']")
+  );
+}
+
+async function readDropdownOptions(openMenu = true) {
+  const pickerBtn = findModelPickerButton();
+  if (!pickerBtn) return [];
+
+  if (openMenu) {
+    pickerBtn.click();
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  const items = Array.from(
+    document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], mat-option')
+  );
+
+  return items
+    .map((el) => {
+      const label = (el.innerText || el.textContent || "").split("\n")[0].trim();
+      const disabled =
+        el.getAttribute("aria-disabled") === "true" ||
+        el.hasAttribute("disabled") ||
+        Boolean(el.querySelector('mat-icon[fonticon="lock"]'));
+      return { el, label, enabled: !disabled };
+    })
+    .filter((item) => item.label.length > 0 && item.label.length < 40);
+}
+
+async function discoverAndReportModels() {
+  try {
+    const options = await readDropdownOptions(true);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    if (!options.length) return;
+
+    await fetch(`${BACKEND_URL}/bridge/capabilities`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        models: options.map(({ label, enabled }) => ({ label, enabled })),
+      }),
+    });
+    console.log("[PrismIDE] Discovered Gemini models:", options.map((o) => o.label));
+  } catch (err) {
+    console.warn("[PrismIDE] Could not read model dropdown:", err);
+  }
+}
+
+async function ensureModelSelected(targetLabel) {
+  if (!targetLabel) return;
+  const pickerBtn = findModelPickerButton();
+  if (!pickerBtn) return;
+
+  if ((pickerBtn.innerText || "").toLowerCase().includes(targetLabel.toLowerCase())) {
+    return;
+  }
+
+  const options = await readDropdownOptions(true);
+  const match = options.find(
+    (o) => o.enabled && o.label.toLowerCase().includes(targetLabel.toLowerCase())
+  );
+
+  if (match) {
+    match.el.click();
+    await new Promise((r) => setTimeout(r, 250));
+    console.log(`[PrismIDE] Switched Gemini model to: ${match.label}`);
+  } else {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  }
+}
+
+function getLatestModelResponseText() {
+  const responses = document.querySelectorAll(
+    "model-response message-content, .model-response-text, message-content"
+  );
+  if (!responses.length) return "";
+  const last = responses[responses.length - 1];
+  return (last.innerText || last.textContent || "").trim();
+}
+
+function isStillGenerating() {
+  return Boolean(
+    document.querySelector('button[aria-label*="Stop"]') ||
+    document.querySelector('mat-icon[fonticon="stop"]')
+  );
+}
+
+async function injectAndWaitForGemini(promptText, targetModel) {
+  const editor = findPromptEditor();
+  if (!editor) {
+    throw new Error("Gemini prompt input box not found on page.");
+  }
+
+  await ensureModelSelected(targetModel);
+
+  const previousResponse = getLatestModelResponseText();
+
+  editor.focus();
+  document.execCommand("selectAll", false, null);
+  document.execCommand("insertText", false, promptText);
+  editor.dispatchEvent(new Event("input", { bubbles: true }));
+
+  await new Promise((r) => setTimeout(r, 250));
+
+  const sendBtn = findSendButton();
+  if (sendBtn && !sendBtn.disabled) {
+    sendBtn.click();
+  } else {
+    editor.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true })
+    );
+  }
+
+  const startTime = Date.now();
+  let stableTicks = 0;
+  let lastSeen = "";
+
+  while (Date.now() - startTime < 90000) {
+    await new Promise((r) => setTimeout(r, 800));
+    const current = getLatestModelResponseText();
+    const generating = isStillGenerating();
+
+    if (current && current !== previousResponse && !generating) {
+      if (current === lastSeen) {
+        stableTicks += 1;
+        if (stableTicks >= 2) {
+          return current;
+        }
+      } else {
+        stableTicks = 0;
+        lastSeen = current;
+      }
+    }
+  }
+
+  throw new Error("Timed out waiting for Gemini response.");
+}
+
+async function pollLoop() {
+  if (isBusy) return;
+  try {
+    const res = await fetch(`${BACKEND_URL}/dispatch/next`);
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data.has_job || !data.job) return;
+
+    isBusy = true;
+    const job = data.job;
+    console.log(
+      `[PrismIDE] Executing job ${job.job_id} (target model: ${job.target_model || "default"})...`
+    );
+
+    const aiResponse = await injectAndWaitForGemini(
+      job.assembled_prompt,
+      job.target_model
+    );
+
+    await fetch(`${BACKEND_URL}/dispatch/result`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        job_id: job.job_id,
+        ai_response: aiResponse,
+        provider: "gemini_web",
+      }),
+    });
+    console.log(`[PrismIDE] Completed and cached job ${job.job_id}.`);
+  } catch (err) {
+    console.error("[PrismIDE] Bridge error:", err);
+  } finally {
+    isBusy = false;
+  }
+}
+
+setTimeout(discoverAndReportModels, 2000);
+setInterval(pollLoop, 600);

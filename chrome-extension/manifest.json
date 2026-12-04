@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "PrismIDE Gemini Bridge",
+  "version": "0.2.0",
+  "description": "Local-first bridge with dynamic model discovery connecting PrismIDE to Gemini.",
+  "host_permissions": [
+    "http://127.0.0.1:8000/*",
+    "https://gemini.google.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["gemini_bridge.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

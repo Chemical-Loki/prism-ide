@@ -1,8 +1,15 @@
-backend/venv/
-backend/models/*.gguf
-backend/chrome_session/
-extension/node_modules/
-extension/out/
+# Python & Virtual Environments
+venv/
+.venv/
 __pycache__/
-*.pyc
-.env
+*.py[cod]
+.pytest_cache/
+
+# Local SQLite Semantic Cache
+*.db
+*.sqlite
+*.sqlite3
+
+# VS Code Packaging & OS Artifacts
+*.vsix
+.DS_Store
