@@ -1,37 +1,128 @@
-const PRISM_BACKEND = "http://127.0.0.1:8000";
-const POLL_INTERVAL_MS = 1000;
-let isProcessing = false;
+const BACKEND_URL = "http://127.0.0.1:8000";
+let isBusy = false;
 
-console.log("[PrismIDE] Gemini DOM bridge active.");
+console.log("[PrismIDE] Gemini DOM bridge active (dynamic model discovery enabled).");
 
-function getResponseNodes() {
-  return [...document.querySelectorAll("model-response, message-content, .model-response-text")];
-}
-
-function extractLatestResponseText(previousCount) {
-  const nodes = getResponseNodes();
-  if (nodes.length <= previousCount) return "";
-  const latest = nodes[nodes.length - 1];
-  return (latest.innerText || latest.textContent || "").trim();
-}
-
-function isGenerating() {
-  return Boolean(
-    document.querySelector(
-      'button[aria-label*="Stop" i], mat-progress-bar, .loading-indicator'
-    )
+function findPromptEditor() {
+  return (
+    document.querySelector('div.ql-editor[contenteditable="true"]') ||
+    document.querySelector('rich-textarea div[contenteditable="true"]') ||
+    document.querySelector('div[contenteditable="true"][role="textbox"]')
   );
 }
 
-async function injectAndSubmit(promptText) {
-  const editor = document.querySelector(
-    'div.ql-editor[contenteditable="true"], rich-textarea div[contenteditable="true"]'
+function findSendButton() {
+  return (
+    document.querySelector('button[aria-label="Send message"]') ||
+    document.querySelector('button[aria-label*="Send" i]') ||
+    document.querySelector("button.send-button") ||
+    document.querySelector('button[data-test-id="send-button"]')
   );
-  if (!editor) {
-    throw new Error("Gemini prompt editor (div.ql-editor) not found.");
+}
+
+function findModelPickerButton() {
+  const container =
+    document.querySelector("input-area-v2, .input-area-container") || document;
+  return (
+    container.querySelector('button[aria-haspopup="menu"]') ||
+    container.querySelector('button[aria-label*="model" i]') ||
+    container.querySelector(".model-picker-button, [data-test-id*='model']")
+  );
+}
+
+async function readDropdownOptions(openMenu = true) {
+  const pickerBtn = findModelPickerButton();
+  if (!pickerBtn) return [];
+
+  if (openMenu) {
+    pickerBtn.click();
+    await new Promise((r) => setTimeout(r, 250));
   }
 
-  // Focus and insert via execCommand so Quill mounts button[aria-label="Send message"]
+  const items = Array.from(
+    document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], mat-option')
+  );
+
+  return items
+    .map((el) => {
+      const label = (el.innerText || el.textContent || "").split("\n")[0].trim();
+      const disabled =
+        el.getAttribute("aria-disabled") === "true" ||
+        el.hasAttribute("disabled") ||
+        Boolean(el.querySelector('mat-icon[fonticon="lock"]'));
+      return { el, label, enabled: !disabled };
+    })
+    .filter((item) => item.label.length > 0 && item.label.length < 40);
+}
+
+async function discoverAndReportModels() {
+  try {
+    const options = await readDropdownOptions(true);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    if (!options.length) return;
+
+    await fetch(`${BACKEND_URL}/bridge/capabilities`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        models: options.map(({ label, enabled }) => ({ label, enabled })),
+      }),
+    });
+    console.log("[PrismIDE] Discovered Gemini models:", options.map((o) => o.label));
+  } catch (err) {
+    console.warn("[PrismIDE] Could not read model dropdown:", err);
+  }
+}
+
+async function ensureModelSelected(targetLabel) {
+  if (!targetLabel) return;
+  const pickerBtn = findModelPickerButton();
+  if (!pickerBtn) return;
+
+  if ((pickerBtn.innerText || "").toLowerCase().includes(targetLabel.toLowerCase())) {
+    return;
+  }
+
+  const options = await readDropdownOptions(true);
+  const match = options.find(
+    (o) => o.enabled && o.label.toLowerCase().includes(targetLabel.toLowerCase())
+  );
+
+  if (match) {
+    match.el.click();
+    await new Promise((r) => setTimeout(r, 250));
+    console.log(`[PrismIDE] Switched Gemini model to: ${match.label}`);
+  } else {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  }
+}
+
+function getLatestModelResponseText() {
+  const responses = document.querySelectorAll(
+    "model-response message-content, .model-response-text, message-content"
+  );
+  if (!responses.length) return "";
+  const last = responses[responses.length - 1];
+  return (last.innerText || last.textContent || "").trim();
+}
+
+function isStillGenerating() {
+  return Boolean(
+    document.querySelector('button[aria-label*="Stop" i]') ||
+    document.querySelector('mat-icon[fonticon="stop"]')
+  );
+}
+
+async function injectAndWaitForGemini(promptText, targetModel) {
+  const editor = findPromptEditor();
+  if (!editor) {
+    throw new Error("Gemini prompt input box not found on page.");
+  }
+
+  await ensureModelSelected(targetModel);
+
+  const previousResponse = getLatestModelResponseText();
+
   editor.focus();
   document.execCommand("selectAll", false, null);
   const inserted = document.execCommand("insertText", false, promptText);
@@ -42,11 +133,16 @@ async function injectAndSubmit(promptText) {
     );
   }
 
-  // Poll up to 1.5s for button[aria-label="Send message"] to render and enable
+  // Poll up to 1.5s for Gemini's new-input-ui to mount and enable button[aria-label="Send message"]
   let sendBtn = null;
   for (let i = 0; i < 30; i++) {
-    sendBtn = document.querySelector('button[aria-label="Send message"]');
-    if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true") {
+    const candidate = findSendButton();
+    if (
+      candidate &&
+      !candidate.disabled &&
+      candidate.getAttribute("aria-disabled") !== "true"
+    ) {
+      sendBtn = candidate;
       break;
     }
     await new Promise((r) => setTimeout(r, 50));
@@ -65,65 +161,67 @@ async function injectAndSubmit(promptText) {
       })
     );
   }
-}
 
-async function waitForCompletion(previousCount, timeoutMs = 45000) {
-  const start = Date.now();
-  let lastText = "";
+  const startTime = Date.now();
   let stableTicks = 0;
+  let lastSeen = "";
 
-  while (Date.now() - start < timeoutMs) {
-    await new Promise((r) => setTimeout(r, 400));
-    const currentText = extractLatestResponseText(previousCount);
-    const generating = isGenerating();
+  while (Date.now() - startTime < 90000) {
+    await new Promise((r) => setTimeout(r, 800));
+    const current = getLatestModelResponseText();
+    const generating = isStillGenerating();
 
-    if (currentText && !generating && currentText === lastText) {
-      stableTicks += 1;
-      if (stableTicks >= 3) {
-        return currentText;
+    if (current && current !== previousResponse && !generating) {
+      if (current === lastSeen) {
+        stableTicks += 1;
+        if (stableTicks >= 2) {
+          return current;
+        }
+      } else {
+        stableTicks = 0;
+        lastSeen = current;
       }
-    } else {
-      stableTicks = 0;
     }
-    lastText = currentText;
   }
 
-  if (lastText) return lastText;
-  throw new Error("Timed out waiting for Gemini web UI response.");
+  throw new Error("Timed out waiting for Gemini response.");
 }
 
-async function pollAndExecute() {
-  if (isProcessing || document.hidden) return;
-  isProcessing = true;
-
+async function pollLoop() {
+  if (isBusy) return;
   try {
-    const res = await fetch(`${PRISM_BACKEND}/dispatch/next`);
+    const res = await fetch(`${BACKEND_URL}/dispatch/next`);
     if (!res.ok) return;
     const data = await res.json();
-    const job = data.job || (data.job_id ? data : null);
-    if (!job || !job.job_id) return;
+    if (!data.has_job || !data.job) return;
 
-    const promptToSend = job.assembled_prompt || job.prompt;
-    const prevCount = getResponseNodes().length;
+    isBusy = true;
+    const job = data.job;
+    console.log(
+      `[PrismIDE] Executing job ${job.job_id} (target model: ${job.target_model || "default"})...`
+    );
 
-    await injectAndSubmit(promptToSend);
-    const aiResponse = await waitForCompletion(prevCount);
+    const aiResponse = await injectAndWaitForGemini(
+      job.assembled_prompt,
+      job.target_model
+    );
 
-    await fetch(`${PRISM_BACKEND}/dispatch/result`, {
+    await fetch(`${BACKEND_URL}/dispatch/result`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         job_id: job.job_id,
         ai_response: aiResponse,
-        status: "completed",
+        provider: "gemini_web",
       }),
     });
-    console.log(`[PrismIDE] Completed job ${job.job_id}`);
+    console.log(`[PrismIDE] Completed and cached job ${job.job_id}.`);
   } catch (err) {
-    console.error("[PrismIDE] Bridge execution error:", err);
+    console.error("[PrismIDE] Bridge error:", err);
   } finally {
-    isProcessing = false;
+    isBusy = false;
   }
 }
 
-setInterval(pollAndExecute, POLL_INTERVAL_MS);
+setTimeout(discoverAndReportModels, 2000);
+setInterval(pollLoop, 600);
