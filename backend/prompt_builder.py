@@ -3,6 +3,7 @@ import re
 from typing import Any
 from ast_slicer import slice_code_context, slice_for_error_audit
 
+# Add "scaffold" into TASK_DIRECTIVES:
 TASK_DIRECTIVES: dict[str, str] = {
     "fix_error": (
         "Identify the root cause and return ONLY a minimal unified diff or corrected function block. "
@@ -18,6 +19,9 @@ TASK_DIRECTIVES: dict[str, str] = {
     ),
     "explain": (
         "Explain how the target symbol works concisely in bullet points, highlighting inputs, side effects, and edge cases."
+    ),
+    "scaffold": (
+        "Generate a complete, runnable project structure as a strict JSON manifest."
     ),
     "general": (
         "Answer directly using the provided AST code context. Keep code snippets minimal and exact."
@@ -124,4 +128,44 @@ def build_assembled_prompt(
         "task_type": normalized_task,
         "target_symbol": target_symbol,
         "cross_file_frames": cross_file_frames,
+    }
+def build_scaffold_prompt(
+    user_prompt: str,
+    workspace_files: list[str] | None = None,
+    preferred_provider: str | None = None,
+    offline_mode: bool = False,
+) -> dict[str, Any]:
+    """Builds a single-pass JSON manifest prompt for 0-to-1 project creation in empty/fresh folders."""
+    existing = ", ".join(workspace_files) if workspace_files else "EMPTY_WORKSPACE"
+
+    assembled_prompt = (
+        f"[TASK: SCAFFOLD_PROJECT] {TASK_DIRECTIVES['scaffold']}\n\n"
+        f"[WORKSPACE STATE]: {existing}\n\n"
+        "[STRICT OUTPUT RULES]\n"
+        "1. Return ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary):\n"
+        "{\n"
+        '  "project_name": "string",\n'
+        '  "setup_commands": ["pip install -r requirements.txt"],\n'
+        '  "files": [\n'
+        '    {"path": "relative/path/to/file.ext", "content": "complete runnable file content"}\n'
+        "  ]\n"
+        "}\n"
+        "2. Include all required config/dependency files (requirements.txt, package.json, .gitignore, README.md) "
+        "and clean, modular entrypoints.\n"
+        "3. Write complete, runnable implementations—never emit TODO placeholders.\n\n"
+        f"[USER REQUEST]\n{user_prompt.strip()}"
+    )
+
+    provider = (
+        "ollama_local"
+        if offline_mode
+        else (preferred_provider or "gemini_web")
+    )
+
+    return {
+        "assembled_prompt": assembled_prompt,
+        "recommended_provider": provider,
+        "task_type": "scaffold",
+        "target_symbol": "PROJECT_SCAFFOLD",
+        "cross_file_frames": [],
     }

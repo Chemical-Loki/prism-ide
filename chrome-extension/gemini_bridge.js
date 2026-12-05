@@ -1,7 +1,7 @@
 const BACKEND_URL = "http://127.0.0.1:8000";
 let isBusy = false;
 
-console.log("[PrismIDE] Gemini DOM bridge active (dynamic model discovery enabled).");
+console.log("[PrismIDE] Gemini DOM bridge active (mode picker + scaffold stream guard enabled).");
 
 function findPromptEditor() {
   return (
@@ -19,7 +19,6 @@ function findSendButton() {
     document.querySelector('button[data-test-id="send-button"]')
   );
 }
-
 
 function findModelPickerButton() {
   return (
@@ -62,8 +61,6 @@ async function readDropdownOptions(openMenu = true) {
         !/upload|drive|photos|image|canvas|deep research/i.test(item.label)
     );
 }
-
-
 
 async function discoverAndReportModels() {
   try {
@@ -143,7 +140,6 @@ async function injectAndWaitForGemini(promptText, targetModel) {
     );
   }
 
-  // Poll up to 1.5s for Gemini's new-input-ui to mount and enable button[aria-label="Send message"]
   let sendBtn = null;
   for (let i = 0; i < 30; i++) {
     const candidate = findSendButton();
@@ -176,7 +172,8 @@ async function injectAndWaitForGemini(promptText, targetModel) {
   let stableTicks = 0;
   let lastSeen = "";
 
-  while (Date.now() - startTime < 90000) {
+  // 120s max timeout + 3.2s stability window (4 x 800ms) for large multi-file JSON scaffolds
+  while (Date.now() - startTime < 120000) {
     await new Promise((r) => setTimeout(r, 800));
     const current = getLatestModelResponseText();
     const generating = isStillGenerating();
@@ -184,7 +181,7 @@ async function injectAndWaitForGemini(promptText, targetModel) {
     if (current && current !== previousResponse && !generating) {
       if (current === lastSeen) {
         stableTicks += 1;
-        if (stableTicks >= 2) {
+        if (stableTicks >= 4) {
           return current;
         }
       } else {

@@ -6,7 +6,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from ast_slicer import slice_code_context, slice_for_error_audit
-from prompt_builder import build_assembled_prompt
+from prompt_builder import build_assembled_prompt, build_scaffold_prompt
+from scaffold_parser import parse_scaffold_manifest
 from semantic_cache import SemanticPromptCache
 
 app = FastAPI(title="PrismIDE Local Orchestrator", version="0.5.0")
@@ -57,7 +58,7 @@ def select_dynamic_gemini_model(
         return None
 
     needs_deep_reasoning = (
-        task_type in ("fix_error", "refactor")
+        task_type in ("fix_error", "refactor", "scaffold")
         or has_traceback
         or sliced_tokens > 1200
     )
@@ -92,7 +93,8 @@ class SliceRequest(BaseModel):
 
 class QueryRequest(SliceRequest):
     prompt: str
-    task_type: str = "general"  # general | explain | fix_error | refactor | write_tests
+    task_type: str = "general"  # general | explain | fix_error | refactor | write_tests | scaffold
+    workspace_files: list[str] = []
     stderr_traceback: str | None = None
     preferred_provider: str | None = None
     offline_mode: bool = False
@@ -178,6 +180,40 @@ def slice_endpoint(req: SliceRequest):
 
 @app.post("/query", operation_id="query_orchestrator")
 def query_orchestrator(req: QueryRequest):
+    is_scaffold = (
+        req.task_type.lower() == "scaffold"
+        or (not req.code.strip() and len(req.workspace_files) == 0)
+    )
+
+    if is_scaffold:
+        assembly = build_scaffold_prompt(
+            user_prompt=req.prompt,
+            workspace_files=req.workspace_files,
+            preferred_provider=req.preferred_provider,
+            offline_mode=req.offline_mode,
+        )
+        assembly["target_gemini_model"] = select_dynamic_gemini_model(
+            task_type="scaffold",
+            sliced_tokens=1500,
+            has_traceback=False,
+        )
+        return {
+            "dispatch_to_ai": True,
+            "is_scaffold": True,
+            "slice": {
+                "mode": "project_scaffold",
+                "target_symbol": "PROJECT_SCAFFOLD",
+                "original_tokens": 0,
+                "sliced_tokens": len(assembly["assembled_prompt"]) // 4,
+                "tokens_saved": 0,
+                "reduction_pct": 0.0,
+                "sliced_code": "",
+            },
+            "cache": {"cache_hit": False},
+            "assembly": assembly,
+            "response": None,
+        }
+
     # 1. AST Context Slicing (<10ms)
     sliced = slice_endpoint(req)
     lang = _detect_language(req.filename, sliced["mode"])
@@ -194,6 +230,7 @@ def query_orchestrator(req: QueryRequest):
         if cached:
             return {
                 "dispatch_to_ai": False,
+                "is_scaffold": False,
                 "slice": sliced,
                 "cache": cached,
                 "assembly": None,
@@ -201,11 +238,6 @@ def query_orchestrator(req: QueryRequest):
             }
 
     # 3. Cache Miss -> Assemble Diff-Oriented Prompt & Select Provider/Model
-    chosen_provider = (
-        "ollama_local"
-        if req.offline_mode
-        else (req.preferred_provider or "gemini_web")
-    )
     assembly = build_assembled_prompt(
         user_prompt=req.prompt,
         sliced_payload=sliced,
@@ -223,6 +255,7 @@ def query_orchestrator(req: QueryRequest):
 
     return {
         "dispatch_to_ai": True,
+        "is_scaffold": False,
         "slice": sliced,
         "cache": {"cache_hit": False},
         "assembly": assembly,
@@ -272,29 +305,42 @@ def enqueue_dispatch_job(req: DispatchRequest):
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Ollama local error: {exc}")
 
+        scaffold_manifest = None
+        scaffold_error = None
+        if req.task_type == "scaffold":
+            try:
+                scaffold_manifest = parse_scaffold_manifest(ai_text)
+            except ValueError as exc:
+                scaffold_error = str(exc)
+
         job_id = str(uuid.uuid4())
         COMPLETED_JOBS[job_id] = {
             "job_id": job_id,
             "status": "completed",
             "ai_response": ai_text,
             "provider": "ollama_local",
+            "scaffold_manifest": scaffold_manifest,
+            "scaffold_error": scaffold_error,
             "completed_at": time.time(),
         }
-        cache.store(
-            prompt=req.prompt,
-            sliced_code=req.sliced_code,
-            ai_response=ai_text,
-            provider="ollama_local",
-            task_type=req.task_type,
-            language=req.language,
-            target_symbol=req.target_symbol,
-            tokens_saved=req.tokens_saved,
-        )
+        if req.task_type != "scaffold":
+            cache.store(
+                prompt=req.prompt,
+                sliced_code=req.sliced_code,
+                ai_response=ai_text,
+                provider="ollama_local",
+                task_type=req.task_type,
+                language=req.language,
+                target_symbol=req.target_symbol,
+                tokens_saved=req.tokens_saved,
+            )
         return {
             "status": "completed",
             "job_id": job_id,
             "provider": "ollama_local",
             "ai_response": ai_text,
+            "scaffold_manifest": scaffold_manifest,
+            "scaffold_error": scaffold_error,
         }
 
     # Default: Queue job for the Gemini Chrome extension bridge
@@ -339,14 +385,30 @@ def poll_next_job():
 @app.post("/dispatch/result", operation_id="submit_job_result")
 def submit_job_result(res: JobResultPayload):
     job_meta = COMPLETED_JOBS.get(res.job_id, {})
+    scaffold_manifest = None
+    scaffold_error = None
+
+    if job_meta.get("task_type") == "scaffold":
+        try:
+            scaffold_manifest = parse_scaffold_manifest(res.ai_response)
+        except ValueError as exc:
+            scaffold_error = str(exc)
+
     COMPLETED_JOBS[res.job_id] = {
         **job_meta,
         "status": "completed",
         "ai_response": res.ai_response,
         "provider": res.provider,
+        "scaffold_manifest": scaffold_manifest,
+        "scaffold_error": scaffold_error,
         "completed_at": time.time(),
     }
-    if "raw_prompt" in job_meta and "sliced_code" in job_meta:
+
+    if (
+        job_meta.get("task_type") != "scaffold"
+        and "raw_prompt" in job_meta
+        and "sliced_code" in job_meta
+    ):
         cache.store(
             prompt=job_meta["raw_prompt"],
             sliced_code=job_meta["sliced_code"],
@@ -357,7 +419,11 @@ def submit_job_result(res: JobResultPayload):
             target_symbol=job_meta.get("target_symbol"),
             tokens_saved=job_meta.get("tokens_saved", 0),
         )
-    return {"status": "recorded", "job_id": res.job_id}
+    return {
+        "status": "recorded",
+        "job_id": res.job_id,
+        "has_scaffold": scaffold_manifest is not None,
+    }
 
 
 @app.get("/dispatch/status/{job_id}", operation_id="get_job_status")
