@@ -43,3 +43,67 @@ def test_query_auto_detects_empty_workspace_scaffold():
     assert body["is_scaffold"] is True
     assert body["assembly"]["task_type"] == "scaffold"
     assert "[TASK: SCAFFOLD_PROJECT]" in body["assembly"]["assembled_prompt"]
+
+
+def test_parse_delimiter_scaffold_preserves_indentation_and_run_command():
+    raw = (
+        "<<<PRISM_META>>>\n"
+        "project_name: demo-api\n"
+        "setup_commands: pip install -r requirements.txt\n"
+        "run_command: uvicorn src.main:app --reload\n"
+        "<<<END_PRISM_META>>>\n\n"
+        "<<<PRISM_FILE: src/main.py>>>\n"
+        "def hello():\n"
+        "    return {'ok': True}\n"
+        "<<<END_PRISM_FILE>>>\n"
+    )
+    manifest = parse_scaffold_manifest(raw)
+    assert manifest["project_name"] == "demo-api"
+    assert manifest["setup_commands"] == ["pip install -r requirements.txt"]
+    assert manifest["run_command"] == "uvicorn src.main:app --reload"
+    assert manifest["files"][0]["content"] == "def hello():\n    return {'ok': True}"
+
+
+def test_stats_credit_scaffold_and_slice_tokens_saved(tmp_path, monkeypatch):
+    import main
+    from semantic_cache import SemanticPromptCache
+
+    monkeypatch.setattr(main, "cache", SemanticPromptCache(db_path=str(tmp_path / "stats.db")))
+    local_client = TestClient(main.app)
+
+    enq = local_client.post(
+        "/dispatch/enqueue",
+        json={
+            "prompt": "Build hello script",
+            "sliced_code": "",
+            "assembled_prompt": "[TASK: SCAFFOLD_PROJECT]",
+            "provider": "gemini_web",
+            "task_type": "scaffold",
+            "tokens_saved": 0,
+        },
+    ).json()
+
+    polled = local_client.get("/dispatch/next").json()
+    assert polled["has_job"] is True
+    assert polled["job"]["job_id"] == enq["job_id"]
+
+    res = local_client.post(
+        "/dispatch/result",
+        json={
+            "job_id": enq["job_id"],
+            "provider": "gemini_web",
+            "ai_response": (
+                "<<<PRISM_META>>>\n"
+                "project_name: hello-cli\n"
+                "<<<END_PRISM_META>>>\n"
+                "<<<PRISM_FILE: main.py>>>\n"
+                "def greet():\n    print('hi')\n"
+                "<<<END_PRISM_FILE>>>"
+            ),
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["has_scaffold"] is True
+
+    stats = local_client.get("/cache/stats").json()
+    assert stats["total_tokens_saved"] > 0

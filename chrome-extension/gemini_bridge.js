@@ -110,7 +110,67 @@ function getLatestModelResponseText() {
   );
   if (!responses.length) return "";
   const last = responses[responses.length - 1];
-  return (last.innerText || last.textContent || "").trim();
+
+  const clone = last.cloneNode(true);
+  const fullRawText = clone.textContent || "";
+  const hasPrismDelimiters = /<<<PRISM_(?:META|FILE)[\s\S]*?>>>/.test(fullRawText);
+
+  const codeBlocks = [];
+  const preNodes = Array.from(clone.querySelectorAll("pre"));
+
+  preNodes.forEach((pre, idx) => {
+    const codeEl = pre.querySelector("code") || pre;
+    const rawCode = (codeEl.textContent || "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
+
+    let lang = "";
+    const langMatch = (codeEl.className || "").match(/language-([\w+-]+)/i);
+    if (langMatch) {
+      lang = langMatch[1];
+    }
+
+    const codeBlockHost = pre.closest("code-block, .code-block");
+    if (codeBlockHost) {
+      codeBlockHost
+        .querySelectorAll(".code-block-decoration, button, mat-icon, [aria-label*='Copy' i]")
+        .forEach((uiEl) => {
+          if (!pre.contains(uiEl)) {
+            uiEl.remove();
+          }
+        });
+    }
+
+    codeBlocks.push({ rawCode, lang });
+    const marker = document.createTextNode(`\n__PRISM_PRE_BLOCK_${idx}__\n`);
+    pre.replaceWith(marker);
+  });
+
+  let serialized = "";
+  if (document.body) {
+    const offscreen = document.createElement("div");
+    offscreen.style.cssText =
+      "position:fixed;left:-99999px;top:0;width:900px;opacity:0;pointer-events:none;z-index:-1;";
+    offscreen.appendChild(clone);
+    document.body.appendChild(offscreen);
+    try {
+      serialized = clone.innerText || clone.textContent || "";
+    } finally {
+      offscreen.remove();
+    }
+  } else {
+    serialized = clone.textContent || "";
+  }
+
+  for (let i = 0; i < codeBlocks.length; i += 1) {
+    const { rawCode, lang } = codeBlocks[i];
+    const token = `__PRISM_PRE_BLOCK_${i}__`;
+    const replacement =
+      hasPrismDelimiters || rawCode.trimStart().startsWith("```")
+        ? rawCode
+        : `\`\`\`${lang}\n${rawCode}\n\`\`\``;
+    serialized = serialized.replace(token, () => replacement);
+  }
+
+  return serialized.trim();
 }
 
 function isStillGenerating() {
@@ -129,6 +189,7 @@ async function injectAndWaitForGemini(promptText, targetModel) {
   await ensureModelSelected(targetModel);
 
   const previousResponse = getLatestModelResponseText();
+  const isScaffoldJob = promptText.includes("[TASK: SCAFFOLD_PROJECT]");
 
   editor.focus();
   document.execCommand("selectAll", false, null);
@@ -168,17 +229,22 @@ async function injectAndWaitForGemini(promptText, targetModel) {
     );
   }
 
+  // Give Gemini 2.5s to register submission and start streaming before polling stability
+  await new Promise((r) => setTimeout(r, 2500));
+
   const startTime = Date.now();
   let stableTicks = 0;
   let lastSeen = "";
 
-  // 120s max timeout + 3.2s stability window (4 x 800ms) for large multi-file JSON scaffolds
   while (Date.now() - startTime < 120000) {
     await new Promise((r) => setTimeout(r, 800));
     const current = getLatestModelResponseText();
     const generating = isStillGenerating();
 
-    if (current && current !== previousResponse && !generating) {
+    // For scaffold jobs, never accept a partial stream before <<<END_PRISM_FILE>>> appears
+    const scaffoldComplete = !isScaffoldJob || current.includes("<<<END_PRISM_FILE>>>");
+
+    if (current && current !== previousResponse && !generating && scaffoldComplete) {
       if (current === lastSeen) {
         stableTicks += 1;
         if (stableTicks >= 4) {
@@ -188,6 +254,9 @@ async function injectAndWaitForGemini(promptText, targetModel) {
         stableTicks = 0;
         lastSeen = current;
       }
+    } else {
+      stableTicks = 0;
+      lastSeen = current;
     }
   }
 

@@ -246,6 +246,7 @@ def _line_window_fallback(
         "effective_line": line,
         "raw_tokens": raw_tokens,
         "sliced_tokens": sliced_tokens,
+        "tokens_saved": max(0, raw_tokens - sliced_tokens),
         "reduction_pct": _calc_reduction(raw_tokens, sliced_tokens),
         "sliced_code": sliced_code,
     }
@@ -283,6 +284,7 @@ def _slice_file_skeleton(
         "effective_line": None,
         "raw_tokens": raw_tokens,
         "sliced_tokens": sliced_tokens,
+        "tokens_saved": max(0, raw_tokens - sliced_tokens),
         "reduction_pct": _calc_reduction(raw_tokens, sliced_tokens),
         "sliced_code": sliced_code,
     }
@@ -315,6 +317,7 @@ def _slice_selection(
         "effective_line": sel_start,
         "raw_tokens": raw_tokens,
         "sliced_tokens": sliced_tokens,
+        "tokens_saved": max(0, raw_tokens - sliced_tokens),
         "reduction_pct": _calc_reduction(raw_tokens, sliced_tokens),
         "sliced_code": sliced_code,
     }
@@ -392,6 +395,7 @@ def _slice_treesitter(
         "effective_line": target_row + 1,
         "raw_tokens": raw_tokens,
         "sliced_tokens": sliced_tokens,
+        "tokens_saved": max(0, raw_tokens - sliced_tokens),
         "reduction_pct": _calc_reduction(raw_tokens, sliced_tokens),
         "sliced_code": sliced_code,
     }
@@ -421,6 +425,7 @@ def slice_code_context(
             "effective_line": error_line or selection_start or line,
             "raw_tokens": raw_tokens,
             "sliced_tokens": raw_tokens,
+            "tokens_saved": 0,
             "reduction_pct": 0.0,
             "sliced_code": code,
         }
@@ -481,6 +486,7 @@ def slice_for_error_audit(
             "effective_line": None,
             "raw_tokens": raw_tokens,
             "sliced_tokens": raw_tokens,
+            "tokens_saved": 0,
             "reduction_pct": 0.0,
             "sliced_code": code,
         }

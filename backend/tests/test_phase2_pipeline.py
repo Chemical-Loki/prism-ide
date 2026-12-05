@@ -191,3 +191,82 @@ def test_cross_file_traceback_and_offline_routing(isolated_client, tmp_path):
     assert res["assembly"]["recommended_provider"] == "ollama_local"
     assert "RELATED TRACEBACK FRAME: checkout.py:2" in res["assembly"]["assembled_prompt"]
     assert "run_checkout" in res["assembly"]["assembled_prompt"]
+
+
+def test_cross_file_imported_syntax_error_targets_imported_file(isolated_client, tmp_path):
+    good_main = tmp_path / "main.py"
+    bad_utils = tmp_path / "utils.py"
+    good_main.write_text("from utils import add\n\nprint(add(2, 3))\n", encoding="utf-8")
+    bad_utils.write_text("def add(a, b):\nreturn a + b\n", encoding="utf-8")
+
+    res = isolated_client.post(
+        "/query",
+        json={
+            "filename": str(good_main),
+            "line": 3,
+            "code": good_main.read_text(encoding="utf-8"),
+            "prompt": "fix the error in the imported file",
+            "task_type": "fix_error",
+            "base_dir": str(tmp_path),
+        },
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["target_filename"] == str(bad_utils)
+    assert "return a + b" in body["slice"]["sliced_code"]
+    assert "IndentationError" in body["assembly"]["assembled_prompt"]
+
+
+def test_explain_cache_prevents_cross_function_collision(isolated_client):
+    q_a = isolated_client.post(
+        "/query",
+        json={
+            "filename": "billing.py",
+            "line": 3,
+            "code": SAMPLE_CODE_A,
+            "prompt": "Explain this function",
+            "task_type": "explain",
+        },
+    ).json()
+
+    isolated_client.post(
+        "/cache/store",
+        json={
+            "prompt": "Explain this function",
+            "sliced_code": q_a["slice"]["sliced_code"],
+            "ai_response": "Explanation for calculate_discount.",
+            "task_type": "explain",
+            "language": "python",
+            "tokens_saved": 200,
+        },
+    )
+
+    q_b = isolated_client.post(
+        "/query",
+        json={
+            "filename": "refunds.py",
+            "line": 3,
+            "code": SAMPLE_CODE_B,
+            "prompt": "What does this function do?",
+            "task_type": "explain",
+            "similarity_threshold": 0.75,
+        },
+    ).json()
+    assert q_b["dispatch_to_ai"] is True
+    assert q_b["cache"]["cache_hit"] is False
+
+
+def test_cache_lru_eviction_and_stats_breakdown(tmp_path):
+    c = SemanticPromptCache(db_path=str(tmp_path / "lru.db"), max_entries=2)
+    c.store("Prompt one", "def a(): pass", "ans 1", tokens_saved=100)
+    c.store("Prompt two", "def b(): pass", "ans 2", tokens_saved=100)
+    c.store("Prompt three", "def d(): pass", "ans 3", tokens_saved=100)
+    c.record_token_savings("slice", 350)
+    c.record_token_savings("scaffold", 500)
+
+    stats = c.stats()
+    assert stats["total_entries"] == 2
+    assert stats["slice_tokens_saved"] == 350
+    assert stats["scaffold_tokens_saved"] == 500
+    assert stats["total_tokens_saved"] == 850
+    assert len(c.recent(limit=5)) == 2

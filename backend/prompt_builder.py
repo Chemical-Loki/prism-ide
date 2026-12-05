@@ -6,12 +6,12 @@ from ast_slicer import slice_code_context, slice_for_error_audit
 # Add "scaffold" into TASK_DIRECTIVES:
 TASK_DIRECTIVES: dict[str, str] = {
     "fix_error": (
-        "Identify the root cause and return ONLY a minimal unified diff or corrected function block. "
-        "Do not rewrite unrelated code or repeat boilerplate."
+        "Identify the root cause and return ONLY a single fenced code block containing the corrected function/class "
+        "(or minimal unified diff). Preserve exact indentation and do not rewrite unrelated code."
     ),
     "refactor": (
         "Refactor the target symbol for clarity and performance. "
-        "Return ONLY the updated function/class block with brief inline rationale."
+        "Return ONLY a single fenced code block with the updated function/class block and brief inline comments."
     ),
     "write_tests": (
         "Write focused unit tests covering edge cases for the target symbol. "
@@ -135,24 +135,28 @@ def build_scaffold_prompt(
     preferred_provider: str | None = None,
     offline_mode: bool = False,
 ) -> dict[str, Any]:
-    """Builds a single-pass JSON manifest prompt for 0-to-1 project creation in empty/fresh folders."""
+    """Builds a single-pass multi-file scaffold prompt using quote-safe delimiter blocks."""
     existing = ", ".join(workspace_files) if workspace_files else "EMPTY_WORKSPACE"
 
     assembled_prompt = (
         f"[TASK: SCAFFOLD_PROJECT] {TASK_DIRECTIVES['scaffold']}\n\n"
         f"[WORKSPACE STATE]: {existing}\n\n"
-        "[STRICT OUTPUT RULES]\n"
-        "1. Return ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary):\n"
-        "{\n"
-        '  "project_name": "string",\n'
-        '  "setup_commands": ["pip install -r requirements.txt"],\n'
-        '  "files": [\n'
-        '    {"path": "relative/path/to/file.ext", "content": "complete runnable file content"}\n'
-        "  ]\n"
-        "}\n"
-        "2. Include all required config/dependency files (requirements.txt, package.json, .gitignore, README.md) "
-        "and clean, modular entrypoints.\n"
-        "3. Write complete, runnable implementations—never emit TODO placeholders.\n\n"
+        "[STRICT OUTPUT FORMAT]\n"
+        "Output ONLY the project metadata and file blocks using these exact delimiters inside a single ```text fenced block (no conversational commentary outside the block):\n\n"
+        "```text\n"
+        "<<<PRISM_META>>>\n"
+        "project_name: your-project-name\n"
+        "setup_commands: pip install -r requirements.txt\n"
+        "run_command: python main.py\n"
+        "<<<END_PRISM_META>>>\n\n"
+        "<<<PRISM_FILE: path/to/file.ext>>>\n"
+        "complete runnable file content here (preserve exact 4-space indentation)\n"
+        "<<<END_PRISM_FILE>>>\n"
+        "```\n\n"
+        "[RULES]\n"
+        "1. Include all required config/dependency files (requirements.txt, package.json, .gitignore, README.md) and clean, modular entrypoints.\n"
+        "2. Write complete, runnable implementations—never emit TODO placeholders.\n"
+        "3. Every file MUST start with <<<PRISM_FILE: relative/path>>> and end with <<<END_PRISM_FILE>>>.\n\n"
         f"[USER REQUEST]\n{user_prompt.strip()}"
     )
 

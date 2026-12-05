@@ -7,8 +7,15 @@ __pycache__/
 
 # Local SQLite Semantic Cache
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 *.sqlite3
+
+# Node / TypeScript / VS Code Build Artifacts
+node_modules/
+out/
+*.tsbuildinfo
 
 # VS Code Packaging & OS Artifacts
 *.vsix

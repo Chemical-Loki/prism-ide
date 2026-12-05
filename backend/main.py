@@ -1,11 +1,13 @@
+import ast
 import os
+import re
 import time
 import uuid
 import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from ast_slicer import slice_code_context, slice_for_error_audit
+from ast_slicer import _get_parsed_buffer, count_tokens, slice_code_context, slice_for_error_audit
 from prompt_builder import build_assembled_prompt, build_scaffold_prompt
 from scaffold_parser import parse_scaffold_manifest
 from semantic_cache import SemanticPromptCache
@@ -18,6 +20,13 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_private_network_access_header(request, call_next):
+    response = await call_next(request)
+    response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
 
 cache = SemanticPromptCache()
 
@@ -95,6 +104,7 @@ class QueryRequest(SliceRequest):
     prompt: str
     task_type: str = "general"  # general | explain | fix_error | refactor | write_tests | scaffold
     workspace_files: list[str] = []
+    imported_files: list[dict] = []
     stderr_traceback: str | None = None
     preferred_provider: str | None = None
     offline_mode: bool = False
@@ -178,6 +188,58 @@ def slice_endpoint(req: SliceRequest):
     )
 
 
+def _find_syntax_error_in_code(code: str, filename: str) -> tuple[int, str] | None:
+    if not code.strip():
+        return None
+    if filename.lower().endswith(".py"):
+        try:
+            ast.parse(code, filename=filename)
+            return None
+        except SyntaxError as exc:
+            return (exc.lineno or 1, f"{type(exc).__name__}: {exc.msg} (line {exc.lineno or 1})")
+
+    lang = _detect_language(filename)
+    if lang == "unknown":
+        return None
+    _, _, tree = _get_parsed_buffer(code, lang)
+    if tree is None or not tree.root_node.has_error:
+        return None
+
+    stack = [tree.root_node]
+    while stack:
+        node = stack.pop(0)
+        if node.type == "ERROR" or node.is_missing:
+            err_line = node.start_point[0] + 1
+            return (err_line, f"SyntaxError near line {err_line}")
+        stack.extend(node.children)
+    return (1, "SyntaxError detected in file")
+
+
+def _discover_local_imports_from_disk(code: str, base_dir: str | None) -> list[dict[str, str]]:
+    if not base_dir or not os.path.isdir(base_dir):
+        return []
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for line in code.splitlines():
+        m = re.match(r"^\s*(?:from\s+\.?([a-zA-Z0-9_.]+)\s+import|import\s+([a-zA-Z0-9_.]+))", line)
+        if not m:
+            continue
+        mod = (m.group(1) or m.group(2) or "").strip()
+        if not mod:
+            continue
+        rel = mod.replace(".", os.sep)
+        for cand in (os.path.join(base_dir, f"{rel}.py"), os.path.join(base_dir, rel, "__init__.py")):
+            abs_cand = os.path.abspath(cand)
+            if abs_cand not in seen and os.path.isfile(abs_cand):
+                seen.add(abs_cand)
+                try:
+                    with open(abs_cand, "r", encoding="utf-8", errors="ignore") as f:
+                        found.append({"filename": abs_cand, "code": f.read()})
+                except OSError:
+                    pass
+    return found
+
+
 @app.post("/query", operation_id="query_orchestrator")
 def query_orchestrator(req: QueryRequest):
     is_scaffold = (
@@ -200,6 +262,7 @@ def query_orchestrator(req: QueryRequest):
         return {
             "dispatch_to_ai": True,
             "is_scaffold": True,
+            "target_filename": req.filename,
             "slice": {
                 "mode": "project_scaffold",
                 "target_symbol": "PROJECT_SCAFFOLD",
@@ -214,23 +277,77 @@ def query_orchestrator(req: QueryRequest):
             "response": None,
         }
 
+    # 0. Cross-file syntax/import error resolution when fixing without an explicit error_line
+    target_req = req
+    target_filename = req.filename
+    effective_traceback = req.stderr_traceback
+
+    if req.task_type == "fix_error" and req.error_line is None:
+        active_err = _find_syntax_error_in_code(req.code, req.filename)
+        if active_err is not None:
+            err_line, err_msg = active_err
+            target_req = req.model_copy(update={"error_line": err_line, "audit_mode": True})
+            if not effective_traceback:
+                effective_traceback = f'File "{req.filename}", line {err_line}\n{err_msg}'
+        else:
+            candidates = list(req.imported_files or [])
+            if not candidates and req.base_dir:
+                candidates = _discover_local_imports_from_disk(req.code, req.base_dir)
+            for imp in candidates:
+                imp_name = str(imp.get("filename") or "")
+                imp_code = str(imp.get("code") or "")
+                if not imp_name or not imp_code.strip():
+                    continue
+                imp_err = _find_syntax_error_in_code(imp_code, imp_name)
+                if imp_err is not None:
+                    err_line, err_msg = imp_err
+                    target_filename = imp_name
+                    target_req = req.model_copy(
+                        update={
+                            "code": imp_code,
+                            "filename": imp_name,
+                            "line": err_line,
+                            "error_line": err_line,
+                            "selection_start": None,
+                            "selection_end": None,
+                            "audit_mode": True,
+                            "base_dir": os.path.dirname(os.path.abspath(imp_name))
+                            if os.path.isabs(imp_name)
+                            else req.base_dir,
+                        }
+                    )
+                    caller_note = f'Imported by "{os.path.basename(req.filename)}"\n'
+                    tb = f'{caller_note}File "{imp_name}", line {err_line}\n{err_msg}'
+                    effective_traceback = (
+                        f"{effective_traceback.strip()}\n\n{tb}"
+                        if effective_traceback and effective_traceback.strip()
+                        else tb
+                    )
+                    break
+
     # 1. AST Context Slicing (<10ms)
-    sliced = slice_endpoint(req)
-    lang = _detect_language(req.filename, sliced["mode"])
+    sliced = slice_endpoint(target_req)
+    lang = _detect_language(target_filename, sliced["mode"])
 
     # 2. Local SQLite + Semantic Vector Cache Check
-    if not req.force_refresh:
+    if not target_req.force_refresh:
         cached = cache.lookup(
-            prompt=req.prompt,
+            prompt=target_req.prompt,
             sliced_code=sliced["sliced_code"],
-            task_type=req.task_type,
+            task_type=target_req.task_type,
             language=lang,
-            similarity_threshold=req.similarity_threshold,
+            similarity_threshold=target_req.similarity_threshold,
         )
         if cached:
+            effective_saved = int(cached.get("tokens_saved") or 0)
+            if effective_saved == 0 and int(sliced.get("raw_tokens") or 0) > 0:
+                effective_saved = int(sliced["raw_tokens"])
+                cache.record_token_savings("cache_hit", effective_saved)
+            cached["effective_tokens_saved"] = effective_saved
             return {
                 "dispatch_to_ai": False,
                 "is_scaffold": False,
+                "target_filename": target_filename,
                 "slice": sliced,
                 "cache": cached,
                 "assembly": None,
@@ -239,23 +356,24 @@ def query_orchestrator(req: QueryRequest):
 
     # 3. Cache Miss -> Assemble Diff-Oriented Prompt & Select Provider/Model
     assembly = build_assembled_prompt(
-        user_prompt=req.prompt,
+        user_prompt=target_req.prompt,
         sliced_payload=sliced,
-        filename=req.filename,
-        task_type=req.task_type,
-        stderr_traceback=req.stderr_traceback,
-        preferred_provider=req.preferred_provider,
-        offline_mode=req.offline_mode,
+        filename=target_filename,
+        task_type=target_req.task_type,
+        stderr_traceback=effective_traceback,
+        preferred_provider=target_req.preferred_provider,
+        offline_mode=target_req.offline_mode,
     )
     assembly["target_gemini_model"] = select_dynamic_gemini_model(
-        task_type=req.task_type,
+        task_type=target_req.task_type,
         sliced_tokens=int(sliced.get("sliced_tokens", 0)),
-        has_traceback=bool(req.stderr_traceback and req.stderr_traceback.strip()),
+        has_traceback=bool(effective_traceback and effective_traceback.strip()),
     )
 
     return {
         "dispatch_to_ai": True,
         "is_scaffold": False,
+        "target_filename": target_filename,
         "slice": sliced,
         "cache": {"cache_hit": False},
         "assembly": assembly,
@@ -286,6 +404,16 @@ def cache_stats():
     return cache.stats()
 
 
+@app.get("/cache/recent", operation_id="cache_recent")
+def cache_recent(limit: int = 10):
+    return {"entries": cache.recent(limit=limit)}
+
+
+@app.delete("/cache/clear", operation_id="cache_clear")
+def cache_clear(include_ledger: bool = False):
+    return cache.clear(include_ledger=include_ledger)
+
+
 @app.post("/dispatch/enqueue", operation_id="enqueue_dispatch_job")
 def enqueue_dispatch_job(req: DispatchRequest):
     # Optional offline local execution via Ollama (Qwen 7B)
@@ -307,11 +435,18 @@ def enqueue_dispatch_job(req: DispatchRequest):
 
         scaffold_manifest = None
         scaffold_error = None
+        effective_saved = max(0, int(req.tokens_saved or 0))
         if req.task_type == "scaffold":
             try:
                 scaffold_manifest = parse_scaffold_manifest(ai_text)
+                effective_saved = sum(
+                    count_tokens(f["content"]) for f in scaffold_manifest["files"]
+                )
+                cache.record_token_savings("scaffold", effective_saved)
             except ValueError as exc:
                 scaffold_error = str(exc)
+        elif effective_saved > 0:
+            cache.record_token_savings("slice", effective_saved)
 
         job_id = str(uuid.uuid4())
         COMPLETED_JOBS[job_id] = {
@@ -321,6 +456,7 @@ def enqueue_dispatch_job(req: DispatchRequest):
             "provider": "ollama_local",
             "scaffold_manifest": scaffold_manifest,
             "scaffold_error": scaffold_error,
+            "tokens_saved": effective_saved,
             "completed_at": time.time(),
         }
         if req.task_type != "scaffold":
@@ -332,7 +468,7 @@ def enqueue_dispatch_job(req: DispatchRequest):
                 task_type=req.task_type,
                 language=req.language,
                 target_symbol=req.target_symbol,
-                tokens_saved=req.tokens_saved,
+                tokens_saved=effective_saved,
             )
         return {
             "status": "completed",
@@ -341,6 +477,7 @@ def enqueue_dispatch_job(req: DispatchRequest):
             "ai_response": ai_text,
             "scaffold_manifest": scaffold_manifest,
             "scaffold_error": scaffold_error,
+            "tokens_saved": effective_saved,
         }
 
     # Default: Queue job for the Gemini Chrome extension bridge
@@ -394,6 +531,15 @@ def submit_job_result(res: JobResultPayload):
         except ValueError as exc:
             scaffold_error = str(exc)
 
+    effective_saved = int(job_meta.get("tokens_saved", 0) or 0)
+    if job_meta.get("task_type") == "scaffold" and scaffold_manifest:
+        effective_saved = sum(
+            count_tokens(f["content"]) for f in scaffold_manifest["files"]
+        )
+        cache.record_token_savings("scaffold", effective_saved)
+    elif job_meta.get("task_type") != "scaffold" and effective_saved > 0:
+        cache.record_token_savings("slice", effective_saved)
+
     COMPLETED_JOBS[res.job_id] = {
         **job_meta,
         "status": "completed",
@@ -401,6 +547,7 @@ def submit_job_result(res: JobResultPayload):
         "provider": res.provider,
         "scaffold_manifest": scaffold_manifest,
         "scaffold_error": scaffold_error,
+        "tokens_saved": effective_saved,
         "completed_at": time.time(),
     }
 

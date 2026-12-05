@@ -1,0 +1,93 @@
+{
+  "name": "prism-ide",
+  "displayName": "PrismIDE",
+  "description": "Local-first AI IDE with 0-to-1 project scaffolding, 97% Tree-sitter CST compression, and 6ms SQLite semantic caching.",
+  "version": "0.5.0",
+  "publisher": "chemical-loki",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "prismide.ask",
+        "title": "PrismIDE: Ask / Edit / Scaffold Project"
+      },
+      {
+        "command": "prismide.explainSymbol",
+        "title": "PrismIDE: Explain Symbol Under Cursor"
+      },
+      {
+        "command": "prismide.fixError",
+        "title": "PrismIDE: Fix Error in Symbol"
+      },
+      {
+        "command": "prismide.scaffoldProject",
+        "title": "PrismIDE: Scaffold New Project From Scratch"
+      },
+      {
+        "command": "prismide.showCacheStats",
+        "title": "PrismIDE: Show Token Savings & Cache Stats"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "prismide.ask",
+        "key": "ctrl+shift+i",
+        "mac": "cmd+shift+i"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "prismide.explainSymbol",
+          "group": "prismide@1"
+        },
+        {
+          "command": "prismide.fixError",
+          "group": "prismide@2"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "prismide.scaffoldProject",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "PrismIDE",
+      "properties": {
+        "prismide.backendUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8000",
+          "description": "Local PrismIDE FastAPI orchestrator URL."
+        },
+        "prismide.offlineMode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Route queries to local Ollama instead of the browser bridge."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.0.0",
+    "typescript": "^5.4.0"
+  }
+}
