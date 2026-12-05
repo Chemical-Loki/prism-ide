@@ -20,13 +20,16 @@ function findSendButton() {
   );
 }
 
+
 function findModelPickerButton() {
-  const container =
-    document.querySelector("input-area-v2, .input-area-container") || document;
   return (
-    container.querySelector('button[aria-haspopup="menu"]') ||
-    container.querySelector('button[aria-label*="model" i]') ||
-    container.querySelector(".model-picker-button, [data-test-id*='model']")
+    document.querySelector('button[aria-label*="mode picker" i]') ||
+    document.querySelector('button[aria-label*="model" i]') ||
+    document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
+    document.querySelector(".model-picker-button") ||
+    [...document.querySelectorAll('button[aria-haspopup="menu"]')].find(
+      (btn) => !/upload|tools|menu|settings/i.test(btn.getAttribute("aria-label") || "")
+    )
   );
 }
 
@@ -52,8 +55,15 @@ async function readDropdownOptions(openMenu = true) {
         Boolean(el.querySelector('mat-icon[fonticon="lock"]'));
       return { el, label, enabled: !disabled };
     })
-    .filter((item) => item.label.length > 0 && item.label.length < 40);
+    .filter(
+      (item) =>
+        item.label.length > 0 &&
+        item.label.length < 40 &&
+        !/upload|drive|photos|image|canvas|deep research/i.test(item.label)
+    );
 }
+
+
 
 async function discoverAndReportModels() {
   try {
