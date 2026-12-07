@@ -23,3 +23,7 @@ out/
 .env
 *.log
 .prismide/
+
+# Showcase Web Build & Generated WASM Assets
+showcase-web/dist/
+showcase-web/public/wasm/
