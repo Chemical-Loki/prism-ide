@@ -107,3 +107,48 @@ def test_stats_credit_scaffold_and_slice_tokens_saved(tmp_path, monkeypatch):
 
     stats = local_client.get("/cache/stats").json()
     assert stats["total_tokens_saved"] > 0
+
+
+def test_parse_markdown_fallback_for_local_models():
+    raw = (
+        "Here is your app:\n\n"
+        "### `src/app.py`\n"
+        "```python\n"
+        "def run():\n"
+        "    return 'ok'\n"
+        "```\n\n"
+        "**requirements.txt**:\n"
+        "```txt\n"
+        "fastapi\n"
+        "```\n"
+    )
+    manifest = parse_scaffold_manifest(raw)
+    assert len(manifest["files"]) == 2
+    assert manifest["files"][0]["path"] == "src/app.py"
+    assert manifest["files"][0]["content"] == "def run():\n    return 'ok'"
+    assert manifest["files"][1]["path"] == "requirements.txt"
+    assert manifest["setup_commands"] == ["pip install -r requirements.txt"]
+    assert manifest["run_command"] == "python src/app.py"
+
+
+def test_extract_multifile_manifest_from_comment_labeled_fences():
+    from scaffold_parser import extract_multifile_manifest
+
+    raw = (
+        "Here are the 2 Python files:\n\n"
+        "```python\n"
+        "# math_utils.py\n"
+        "def multiply(a, b):\n"
+        "    return a * b\n"
+        "```\n\n"
+        "```python\n"
+        "# main.py\n"
+        "from math_utils import multiply\n"
+        "print(multiply(3, 4))\n"
+        "```\n"
+    )
+    manifest = extract_multifile_manifest(raw)
+    assert manifest is not None
+    assert [f["path"] for f in manifest["files"]] == ["math_utils.py", "main.py"]
+    assert "def multiply(a, b):" in manifest["files"][0]["content"]
+    assert "from math_utils import multiply" in manifest["files"][1]["content"]

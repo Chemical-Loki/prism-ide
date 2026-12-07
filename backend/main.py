@@ -8,8 +8,24 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from ast_slicer import _get_parsed_buffer, count_tokens, slice_code_context, slice_for_error_audit
+from model_manager import (
+    OLLAMA_BASE_URL,
+    PULL_JOBS,
+    QUANT_MULTIPLIERS,
+    SETUP_JOBS,
+    build_recommended_catalog,
+    call_direct_api,
+    delete_ollama_model,
+    detect_api_provider,
+    ensure_ollama_running_sync,
+    get_system_specs,
+    list_ollama_models,
+    start_ollama_pull,
+    start_ollama_setup,
+    uninstall_ollama,
+)
 from prompt_builder import build_assembled_prompt, build_scaffold_prompt
-from scaffold_parser import parse_scaffold_manifest
+from scaffold_parser import extract_multifile_manifest, parse_scaffold_manifest
 from semantic_cache import SemanticPromptCache
 
 app = FastAPI(title="PrismIDE Local Orchestrator", version="0.5.0")
@@ -59,29 +75,157 @@ def _detect_language(filename: str, slice_mode: str = "") -> str:
     return cleaned if cleaned and cleaned != "line_window" else "unknown"
 
 
+_DEEP_INTENT_RE = re.compile(
+    r"\b("
+    r"race condition|deadlock|memory leak|concurren(?:t|cy)|thread[- ]?safe|async(?:io)?|"
+    r"architect(?:ure)?|design pattern|state machine|security|vulnerabilit(?:y|ies)|"
+    r"sql injection|xss|csrf|authenticat(?:e|ion)|authoriz(?:e|ation)|"
+    r"optimi[sz]e|time complexity|big[- ]?o|bottleneck|profil(?:e|ing)|"
+    r"cross[- ]?file|migration|schema|edge[- ]?cases?|root cause|stack trace|traceback|"
+    r"refactor|rewrite|debug|fix"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_TRIVIAL_INTENT_RE = re.compile(
+    r"\b(rename|typo|docstring|comment|format|one[- ]?liner|summarize|tldr)\b",
+    re.IGNORECASE,
+)
+
+_DEEP_MODEL_PATTERNS = [
+    re.compile(r"\bpro\b", re.I),
+    re.compile(r"\bthinking\b", re.I),
+    re.compile(r"\bdeep\b", re.I),
+    re.compile(r"\breasoning\b", re.I),
+    re.compile(r"\bcarbon\b", re.I),
+    re.compile(r"\bultra\b", re.I),
+    re.compile(r"\bneon\b", re.I),
+]
+
+_BALANCED_MODEL_PATTERNS = [
+    re.compile(r"\bneon\b", re.I),
+    re.compile(r"\bpro\b", re.I),
+    re.compile(r"\bthinking\b", re.I),
+    re.compile(r"\bhydrogen\b", re.I),
+    re.compile(r"\bflash\b", re.I),
+    re.compile(r"\bauto\b", re.I),
+]
+
+_FAST_MODEL_PATTERNS = [
+    re.compile(r"\bflash[- ]?lite\b", re.I),
+    re.compile(r"\bfast\b", re.I),
+    re.compile(r"\bflash\b", re.I),
+    re.compile(r"\bhydrogen\b", re.I),
+    re.compile(r"\blite\b", re.I),
+    re.compile(r"\bmini\b", re.I),
+    re.compile(r"\bauto\b", re.I),
+]
+
+
+def score_prompt_complexity(
+    task_type: str,
+    sliced_tokens: int,
+    has_traceback: bool,
+    prompt: str = "",
+    cross_file_count: int = 0,
+) -> dict[str, object]:
+    """Scores prompt + context complexity deterministically into fast / balanced / deep tiers."""
+    score = 0
+    reasons: list[str] = []
+    normalized_task = (task_type or "general").lower()
+
+    if normalized_task == "scaffold":
+        score += 4
+        reasons.append("scaffold_task")
+    elif normalized_task == "fix_error":
+        score += 3
+        reasons.append("fix_error_task")
+    elif normalized_task == "refactor":
+        score += 2
+        reasons.append("refactor_task")
+    elif normalized_task == "write_tests":
+        score += 1
+        reasons.append("write_tests_task")
+
+    if has_traceback:
+        score += 2
+        reasons.append("has_traceback")
+
+    if cross_file_count > 0:
+        score += 2
+        reasons.append("cross_file_context")
+
+    if sliced_tokens > 1800:
+        score += 2
+        reasons.append("large_slice")
+    elif sliced_tokens > 900:
+        score += 1
+        reasons.append("medium_slice")
+
+    prompt_clean = (prompt or "").strip()
+    if prompt_clean:
+        deep_hits = {m.group(0).lower() for m in _DEEP_INTENT_RE.finditer(prompt_clean)}
+        if len(deep_hits) >= 2:
+            score += 3
+            reasons.append("multi_deep_signals")
+        elif len(deep_hits) == 1:
+            score += 2
+            reasons.append("deep_intent_signal")
+
+        if len(prompt_clean) > 280 or prompt_clean.count("\n") >= 3:
+            score += 1
+            reasons.append("detailed_prompt")
+
+        if _TRIVIAL_INTENT_RE.search(prompt_clean) and not deep_hits and not has_traceback:
+            score = max(0, score - 2)
+            reasons.append("trivial_intent")
+
+    if score >= 4:
+        tier = "deep"
+    elif score >= 2:
+        tier = "balanced"
+    else:
+        tier = "fast"
+
+    return {"tier": tier, "score": score, "reasons": reasons}
+
+
 def select_dynamic_gemini_model(
-    task_type: str, sliced_tokens: int, has_traceback: bool
+    task_type: str,
+    sliced_tokens: int,
+    has_traceback: bool,
+    prompt: str = "",
+    cross_file_count: int = 0,
 ) -> str | None:
-    enabled = [m["label"] for m in AVAILABLE_GEMINI_MODELS if m.get("enabled", True)]
+    enabled = [
+        str(m["label"]).strip()
+        for m in AVAILABLE_GEMINI_MODELS
+        if m.get("enabled", True) and str(m.get("label", "")).strip()
+    ]
     if not enabled:
         return None
 
-    needs_deep_reasoning = (
-        task_type in ("fix_error", "refactor", "scaffold")
-        or has_traceback
-        or sliced_tokens > 1200
+    complexity = score_prompt_complexity(
+        task_type=task_type,
+        sliced_tokens=sliced_tokens,
+        has_traceback=has_traceback,
+        prompt=prompt,
+        cross_file_count=cross_file_count,
     )
+    tier = complexity["tier"]
 
-    preferred_keywords = (
-        ["pro", "thinking", "deep", "neon", "carbon"]
-        if needs_deep_reasoning
-        else ["fast", "flash", "auto", "hydrogen"]
-    )
+    if tier == "deep":
+        pattern_groups = [_DEEP_MODEL_PATTERNS, _BALANCED_MODEL_PATTERNS]
+    elif tier == "balanced":
+        pattern_groups = [_BALANCED_MODEL_PATTERNS, _DEEP_MODEL_PATTERNS, _FAST_MODEL_PATTERNS]
+    else:
+        pattern_groups = [_FAST_MODEL_PATTERNS, _BALANCED_MODEL_PATTERNS]
 
-    for kw in preferred_keywords:
-        for label in enabled:
-            if kw in label.lower():
-                return label
+    for patterns in pattern_groups:
+        for pat in patterns:
+            for label in enabled:
+                if pat.search(label):
+                    return label
 
     return enabled[0]
 
@@ -132,19 +276,29 @@ class DispatchRequest(BaseModel):
     prompt: str
     sliced_code: str
     assembled_prompt: str
-    provider: str = "gemini_web"  # gemini_web | ollama_local
+    provider: str = "gemini_web"  # gemini_web | ollama_local | api_direct
     task_type: str = "general"
     language: str = "python"
     target_symbol: str | None = None
     tokens_saved: int = 0
     sliced_tokens: int = 0
     ollama_model: str = "qwen2.5-coder:7b"
+    api_key: str | None = None
+
+
+class ModelPullRequest(BaseModel):
+    model: str
+
+
+class ApiKeyDetectRequest(BaseModel):
+    api_key: str
 
 
 class JobResultPayload(BaseModel):
     job_id: str
-    ai_response: str
+    ai_response: str = ""
     provider: str = "gemini_web"
+    error: str | None = None
 
 
 @app.get("/health", operation_id="health_check")
@@ -254,10 +408,17 @@ def query_orchestrator(req: QueryRequest):
             preferred_provider=req.preferred_provider,
             offline_mode=req.offline_mode,
         )
+        assembly["complexity"] = score_prompt_complexity(
+            task_type="scaffold",
+            sliced_tokens=1500,
+            has_traceback=False,
+            prompt=req.prompt,
+        )
         assembly["target_gemini_model"] = select_dynamic_gemini_model(
             task_type="scaffold",
             sliced_tokens=1500,
             has_traceback=False,
+            prompt=req.prompt,
         )
         return {
             "dispatch_to_ai": True,
@@ -352,6 +513,7 @@ def query_orchestrator(req: QueryRequest):
                 "cache": cached,
                 "assembly": None,
                 "response": cached["ai_response"],
+                "multi_file_manifest": extract_multifile_manifest(cached["ai_response"]),
             }
 
     # 3. Cache Miss -> Assemble Diff-Oriented Prompt & Select Provider/Model
@@ -364,10 +526,21 @@ def query_orchestrator(req: QueryRequest):
         preferred_provider=target_req.preferred_provider,
         offline_mode=target_req.offline_mode,
     )
+    has_tb = bool(effective_traceback and effective_traceback.strip())
+    cross_count = len(assembly.get("cross_file_frames") or []) + len(req.imported_files or [])
+    assembly["complexity"] = score_prompt_complexity(
+        task_type=target_req.task_type,
+        sliced_tokens=int(sliced.get("sliced_tokens", 0)),
+        has_traceback=has_tb,
+        prompt=target_req.prompt,
+        cross_file_count=cross_count,
+    )
     assembly["target_gemini_model"] = select_dynamic_gemini_model(
         task_type=target_req.task_type,
         sliced_tokens=int(sliced.get("sliced_tokens", 0)),
-        has_traceback=bool(effective_traceback and effective_traceback.strip()),
+        has_traceback=has_tb,
+        prompt=target_req.prompt,
+        cross_file_count=cross_count,
     )
 
     return {
@@ -414,13 +587,169 @@ def cache_clear(include_ledger: bool = False):
     return cache.clear(include_ledger=include_ledger)
 
 
+@app.get("/models/overview", operation_id="models_overview")
+def models_overview(quant: str = "q4_K_M"):
+    specs = get_system_specs()
+    ollama = list_ollama_models()
+    recommended = build_recommended_catalog(specs, quant=quant)
+    return {
+        "specs": specs,
+        "quant_options": QUANT_MULTIPLIERS,
+        "ollama_installed": ollama["ollama_installed"],
+        "ollama_managed_by_prismide": ollama["ollama_managed_by_prismide"],
+        "ollama_running": ollama["ollama_running"],
+        "installed_models": ollama["models"],
+        "recommended_models": recommended,
+    }
+
+
+@app.post("/models/ollama/setup", operation_id="setup_ollama_runtime")
+def setup_ollama_runtime():
+    return start_ollama_setup()
+
+
+@app.get("/models/ollama/setup/status/{job_id}", operation_id="setup_ollama_status")
+def setup_ollama_status(job_id: str):
+    job = SETUP_JOBS.get(job_id)
+    if not job:
+        return {"status": "not_found", "job_id": job_id}
+    return job
+
+
+@app.delete("/models/ollama/uninstall", operation_id="uninstall_ollama_runtime")
+def uninstall_ollama_runtime(remove_models: bool = False):
+    try:
+        return uninstall_ollama(remove_models=remove_models)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Ollama uninstall failed: {exc}")
+
+
+@app.post("/models/pull", operation_id="pull_local_model")
+def pull_local_model(req: ModelPullRequest):
+    try:
+        return start_ollama_pull(req.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/models/pull/status/{job_id}", operation_id="pull_model_status")
+def pull_model_status(job_id: str):
+    job = PULL_JOBS.get(job_id)
+    if not job:
+        return {"status": "not_found", "job_id": job_id}
+    return job
+
+
+@app.delete("/models/delete", operation_id="delete_local_model")
+def remove_local_model(model: str):
+    try:
+        return delete_ollama_model(model)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Could not delete model: {exc}")
+
+
+@app.post("/apikey/detect", operation_id="detect_api_key_provider")
+def detect_api_key_provider(req: ApiKeyDetectRequest):
+    return detect_api_provider(req.api_key)
+
+
+def _finalize_sync_dispatch(
+    req: DispatchRequest, ai_text: str, resolved_provider: str, target_model: str
+) -> dict:
+    scaffold_manifest = None
+    scaffold_error = None
+    multi_file_manifest = None
+    effective_saved = max(0, int(req.tokens_saved or 0))
+    if req.task_type == "scaffold":
+        try:
+            scaffold_manifest = parse_scaffold_manifest(ai_text)
+            effective_saved = sum(
+                count_tokens(f["content"]) for f in scaffold_manifest["files"]
+            )
+            cache.record_token_savings("scaffold", effective_saved)
+        except ValueError as exc:
+            scaffold_error = str(exc)
+    else:
+        multi_file_manifest = extract_multifile_manifest(ai_text)
+        if effective_saved > 0:
+            cache.record_token_savings("slice", effective_saved)
+
+    job_id = str(uuid.uuid4())
+    COMPLETED_JOBS[job_id] = {
+        "job_id": job_id,
+        "status": "completed",
+        "ai_response": ai_text,
+        "provider": resolved_provider,
+        "target_model": target_model,
+        "scaffold_manifest": scaffold_manifest,
+        "multi_file_manifest": multi_file_manifest,
+        "scaffold_error": scaffold_error,
+        "tokens_saved": effective_saved,
+        "completed_at": time.time(),
+    }
+    if req.task_type != "scaffold":
+        cache.store(
+            prompt=req.prompt,
+            sliced_code=req.sliced_code,
+            ai_response=ai_text,
+            provider=resolved_provider,
+            task_type=req.task_type,
+            language=req.language,
+            target_symbol=req.target_symbol,
+            tokens_saved=effective_saved,
+        )
+    return {
+        "status": "completed",
+        "job_id": job_id,
+        "provider": resolved_provider,
+        "target_model": target_model,
+        "ai_response": ai_text,
+        "scaffold_manifest": scaffold_manifest,
+        "multi_file_manifest": multi_file_manifest,
+        "scaffold_error": scaffold_error,
+        "tokens_saved": effective_saved,
+    }
+
+
 @app.post("/dispatch/enqueue", operation_id="enqueue_dispatch_job")
 def enqueue_dispatch_job(req: DispatchRequest):
-    # Optional offline local execution via Ollama (Qwen 7B)
+    token_estimate = req.sliced_tokens or (len(req.sliced_code) // 4)
+    has_tb = "STDERR TRACEBACK" in req.assembled_prompt
+    cross_count = req.assembled_prompt.count("RELATED TRACEBACK FRAME:")
+    complexity = score_prompt_complexity(
+        task_type=req.task_type,
+        sliced_tokens=token_estimate,
+        has_traceback=has_tb,
+        prompt=req.prompt,
+        cross_file_count=cross_count,
+    )
+
+    if req.provider == "api_direct":
+        if not req.api_key or not req.api_key.strip():
+            raise HTTPException(status_code=400, detail="API key is required for api_direct provider.")
+        try:
+            ai_text, resolved_provider, target_model = call_direct_api(
+                api_key=req.api_key,
+                assembled_prompt=req.assembled_prompt,
+                complexity_tier=str(complexity["tier"]),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Direct API error: {exc}")
+        return _finalize_sync_dispatch(req, ai_text, resolved_provider, target_model)
+
     if req.provider == "ollama_local":
+        if not ensure_ollama_running_sync():
+            raise HTTPException(
+                status_code=503,
+                detail="Ollama is not installed or running. Open Models & Keys in PrismIDE to install/start Ollama, or switch to Gemini Web / API Key.",
+            )
         try:
             resp = httpx.post(
-                "http://127.0.0.1:11434/api/chat",
+                f"{OLLAMA_BASE_URL}/api/chat",
                 json={
                     "model": req.ollama_model,
                     "messages": [{"role": "user", "content": req.assembled_prompt}],
@@ -428,64 +757,26 @@ def enqueue_dispatch_job(req: DispatchRequest):
                 },
                 timeout=120.0,
             )
+            if resp.status_code == 404:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Local model '{req.ollama_model}' is not downloaded in Ollama yet. Open Models & Keys and install or select an installed model.",
+                )
             resp.raise_for_status()
             ai_text = resp.json()["message"]["content"]
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Ollama local error: {exc}")
-
-        scaffold_manifest = None
-        scaffold_error = None
-        effective_saved = max(0, int(req.tokens_saved or 0))
-        if req.task_type == "scaffold":
-            try:
-                scaffold_manifest = parse_scaffold_manifest(ai_text)
-                effective_saved = sum(
-                    count_tokens(f["content"]) for f in scaffold_manifest["files"]
-                )
-                cache.record_token_savings("scaffold", effective_saved)
-            except ValueError as exc:
-                scaffold_error = str(exc)
-        elif effective_saved > 0:
-            cache.record_token_savings("slice", effective_saved)
-
-        job_id = str(uuid.uuid4())
-        COMPLETED_JOBS[job_id] = {
-            "job_id": job_id,
-            "status": "completed",
-            "ai_response": ai_text,
-            "provider": "ollama_local",
-            "scaffold_manifest": scaffold_manifest,
-            "scaffold_error": scaffold_error,
-            "tokens_saved": effective_saved,
-            "completed_at": time.time(),
-        }
-        if req.task_type != "scaffold":
-            cache.store(
-                prompt=req.prompt,
-                sliced_code=req.sliced_code,
-                ai_response=ai_text,
-                provider="ollama_local",
-                task_type=req.task_type,
-                language=req.language,
-                target_symbol=req.target_symbol,
-                tokens_saved=effective_saved,
-            )
-        return {
-            "status": "completed",
-            "job_id": job_id,
-            "provider": "ollama_local",
-            "ai_response": ai_text,
-            "scaffold_manifest": scaffold_manifest,
-            "scaffold_error": scaffold_error,
-            "tokens_saved": effective_saved,
-        }
+        return _finalize_sync_dispatch(req, ai_text, "ollama_local", req.ollama_model)
 
     # Default: Queue job for the Gemini Chrome extension bridge
-    token_estimate = req.sliced_tokens or (len(req.sliced_code) // 4)
     target_model = select_dynamic_gemini_model(
         task_type=req.task_type,
         sliced_tokens=token_estimate,
-        has_traceback="STDERR TRACEBACK" in req.assembled_prompt,
+        has_traceback=has_tb,
+        prompt=req.prompt,
+        cross_file_count=cross_count,
     )
 
     job_id = str(uuid.uuid4())
@@ -493,6 +784,7 @@ def enqueue_dispatch_job(req: DispatchRequest):
         "job_id": job_id,
         "provider": "gemini_web",
         "target_model": target_model,
+        "complexity_tier": complexity["tier"],
         "assembled_prompt": req.assembled_prompt,
         "raw_prompt": req.prompt,
         "sliced_code": req.sliced_code,
@@ -507,6 +799,7 @@ def enqueue_dispatch_job(req: DispatchRequest):
         "job_id": job_id,
         "provider": "gemini_web",
         "target_model": target_model,
+        "complexity": complexity,
     }
 
 
@@ -522,14 +815,28 @@ def poll_next_job():
 @app.post("/dispatch/result", operation_id="submit_job_result")
 def submit_job_result(res: JobResultPayload):
     job_meta = COMPLETED_JOBS.get(res.job_id, {})
+    if res.error:
+        COMPLETED_JOBS[res.job_id] = {
+            **job_meta,
+            "status": "failed",
+            "error": res.error,
+            "ai_response": res.ai_response,
+            "provider": res.provider,
+            "completed_at": time.time(),
+        }
+        return {"status": "failed", "job_id": res.job_id, "error": res.error}
+
     scaffold_manifest = None
     scaffold_error = None
+    multi_file_manifest = None
 
     if job_meta.get("task_type") == "scaffold":
         try:
             scaffold_manifest = parse_scaffold_manifest(res.ai_response)
         except ValueError as exc:
             scaffold_error = str(exc)
+    else:
+        multi_file_manifest = extract_multifile_manifest(res.ai_response)
 
     effective_saved = int(job_meta.get("tokens_saved", 0) or 0)
     if job_meta.get("task_type") == "scaffold" and scaffold_manifest:
@@ -546,6 +853,7 @@ def submit_job_result(res: JobResultPayload):
         "ai_response": res.ai_response,
         "provider": res.provider,
         "scaffold_manifest": scaffold_manifest,
+        "multi_file_manifest": multi_file_manifest,
         "scaffold_error": scaffold_error,
         "tokens_saved": effective_saved,
         "completed_at": time.time(),

@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from fastapi.testclient import TestClient
 from main import app
-from ast_slicer import EXT_TO_LANG, count_tokens
+from ast_slicer import count_tokens
 
 client = TestClient(app)
 

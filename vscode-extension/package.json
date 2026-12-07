@@ -12,10 +12,29 @@
     "Other"
   ],
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onView:prismide.chatView"
   ],
   "main": "./out/extension.js",
   "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "prismide-sidebar",
+          "title": "PrismIDE",
+          "icon": "media/prism-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "prismide-sidebar": [
+        {
+          "type": "webview",
+          "id": "prismide.chatView",
+          "name": "PrismIDE"
+        }
+      ]
+    },
     "commands": [
       {
         "command": "prismide.ask",
@@ -75,6 +94,17 @@
           "type": "boolean",
           "default": false,
           "description": "Route queries to local Ollama instead of the browser bridge."
+        },
+        "prismide.providerMode": {
+          "type": "string",
+          "enum": ["gemini_web", "ollama_local", "api_direct"],
+          "default": "gemini_web",
+          "description": "Active inference provider mode."
+        },
+        "prismide.ollamaModel": {
+          "type": "string",
+          "default": "qwen2.5-coder:7b",
+          "description": "Local Ollama model tag to use when Ollama mode is active."
         }
       }
     }

@@ -270,3 +270,129 @@ def test_cache_lru_eviction_and_stats_breakdown(tmp_path):
     assert stats["scaffold_tokens_saved"] == 500
     assert stats["total_tokens_saved"] == 850
     assert len(c.recent(limit=5)) == 2
+
+
+def test_dynamic_model_selection_complexity_and_safety(monkeypatch):
+    monkeypatch.setattr(
+        main,
+        "AVAILABLE_GEMINI_MODELS",
+        [
+            {"label": "Improve Draft", "enabled": True},
+            {"label": "Fast", "enabled": True},
+            {"label": "Thinking", "enabled": True},
+            {"label": "Pro", "enabled": False},
+        ],
+    )
+
+    # Trivial general question -> Fast (must NOT match "pro" inside "Improve Draft")
+    fast_pick = main.select_dynamic_gemini_model(
+        task_type="general",
+        sliced_tokens=200,
+        has_traceback=False,
+        prompt="Summarize what this helper does",
+    )
+    assert fast_pick == "Fast"
+
+    # Complex general prompt (race condition + deadlock) -> skips disabled "Pro" and picks "Thinking"
+    deep_pick = main.select_dynamic_gemini_model(
+        task_type="general",
+        sliced_tokens=300,
+        has_traceback=False,
+        prompt="Find any race condition or deadlock across these async workers",
+    )
+    assert deep_pick == "Thinking"
+
+    # Trivial rename refactor -> stays balanced/fast instead of blindly forcing deep
+    comp = main.score_prompt_complexity(
+        task_type="refactor",
+        sliced_tokens=150,
+        has_traceback=False,
+        prompt="Rename variable x to count",
+    )
+    assert comp["tier"] == "fast"
+
+    # Empty capability list -> cleanly returns None
+    monkeypatch.setattr(main, "AVAILABLE_GEMINI_MODELS", [])
+    assert main.select_dynamic_gemini_model("fix_error", 2000, True, "fix crash") is None
+
+
+def test_api_key_autodetection_and_hardware_model_catalog(isolated_client):
+    from model_manager import build_recommended_catalog, detect_api_provider
+
+    assert detect_api_provider("AIzaSyDummyKey1234567890")["provider"] == "gemini"
+    assert detect_api_provider("sk-ant-api03-dummykey1234567890")["provider"] == "anthropic"
+    assert detect_api_provider("gsk_dummykey1234567890")["provider"] == "groq"
+    assert detect_api_provider("sk-proj-dummykey1234567890")["provider"] == "openai"
+    assert detect_api_provider("invalid")["valid"] is False
+
+    resp = isolated_client.post("/apikey/detect", json={"api_key": "AIzaSyDummyKey1234567890"})
+    assert resp.status_code == 200
+    assert resp.json()["provider"] == "gemini"
+
+    # Low-RAM 8GB laptop should recommend 1.5B/3B Q4 and mark 32B heavy
+    low_spec_rec = build_recommended_catalog({"ram_gb": 8.0, "disk_free_gb": 50.0}, quant="q4_K_M")
+    by_id = {m["id"]: m for m in low_spec_rec}
+    assert by_id["qwen2.5-coder:3b"]["fit"] == "recommended"
+    assert by_id["qwen2.5-coder:32b"]["fit"] == "heavy"
+    assert by_id["qwen2.5-coder:7b"]["tag"] == "qwen2.5-coder:7b-instruct-q4_K_M"
+
+    q8_rec = build_recommended_catalog({"ram_gb": 16.0, "disk_free_gb": 50.0}, quant="q8_0")
+    assert {m["id"]: m for m in q8_rec}["qwen2.5-coder:7b"]["tag"] == "qwen2.5-coder:7b-instruct-q8_0"
+
+    overview = isolated_client.get("/models/overview?quant=q5_K_M")
+    assert overview.status_code == 200
+    assert "specs" in overview.json()
+    assert "ollama_installed" in overview.json()
+    assert len(overview.json()["recommended_models"]) >= 4
+
+
+def test_cross_platform_ollama_executable_discovery(tmp_path, monkeypatch):
+    import model_manager
+
+    fake_win_exe = tmp_path / "Programs" / "Ollama" / "ollama.exe"
+    fake_win_exe.parent.mkdir(parents=True)
+    fake_win_exe.write_text("exe", encoding="utf-8")
+
+    monkeypatch.setattr(model_manager.shutil, "which", lambda _cmd: None)
+    monkeypatch.setattr(model_manager.platform, "system", lambda: "Windows")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert model_manager.find_ollama_executable() == str(fake_win_exe)
+
+    fake_mac_bin = tmp_path / "ollama"
+    fake_mac_bin.write_text("bin", encoding="utf-8")
+    monkeypatch.setattr(model_manager.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(model_manager.shutil, "which", lambda cmd: str(fake_mac_bin) if cmd == "ollama" else None)
+    assert model_manager.find_ollama_executable() == str(fake_mac_bin)
+
+
+def test_uninstall_ollama_requires_prismide_receipt_and_cleans_bundle(tmp_path, monkeypatch):
+    import model_manager
+
+    receipt_file = tmp_path / ".prismide" / "ollama_install.json"
+    monkeypatch.setattr(model_manager, "OLLAMA_RECEIPT_PATH", str(receipt_file))
+    monkeypatch.setattr(model_manager, "_stop_ollama_processes", lambda: None)
+
+    # Without receipt -> refuses uninstall
+    with pytest.raises(ValueError, match="not installed by PrismIDE"):
+        model_manager.uninstall_ollama()
+
+    # With PrismIDE app_bundle receipt -> removes bundle and receipt
+    fake_app = tmp_path / "Applications" / "Ollama.app"
+    (fake_app / "Contents" / "Resources").mkdir(parents=True)
+    fake_exe = fake_app / "Contents" / "Resources" / "ollama"
+    fake_exe.write_text("bin", encoding="utf-8")
+
+    monkeypatch.setattr(model_manager.platform, "system", lambda: "Darwin")
+    model_manager._write_install_receipt(
+        {
+            "installed_by_prismide": True,
+            "os": "Darwin",
+            "method": "app_bundle",
+            "app_path": str(fake_app),
+            "exe_path": str(fake_exe),
+        }
+    )
+    res = model_manager.uninstall_ollama(remove_models=False)
+    assert res["status"] == "uninstalled"
+    assert not fake_app.exists()
+    assert not receipt_file.exists()

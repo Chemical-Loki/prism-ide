@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
 
 export const PRISM_DIFF_SCHEME = 'prismide-diff';
 
@@ -28,19 +29,72 @@ interface ExtractedCodeBlock {
   code: string;
 }
 
+const LANG_TO_DEFAULT_FILENAME: Record<string, string> = {
+  python: 'main.py',
+  py: 'main.py',
+  javascript: 'index.js',
+  js: 'index.js',
+  typescript: 'index.ts',
+  ts: 'index.ts',
+  tsx: 'App.tsx',
+  jsx: 'App.jsx',
+  html: 'index.html',
+  css: 'styles.css',
+  json: 'config.json',
+};
+
+function suggestFilenameForBlock(block: ExtractedCodeBlock, taskType?: string): string {
+  const base = LANG_TO_DEFAULT_FILENAME[block.lang] || 'generated.py';
+  if (taskType === 'write_tests' && base.endsWith('.py')) {
+    return 'test_generated.py';
+  }
+  return base;
+}
+
 function extractCodeBlock(aiResponse: string): ExtractedCodeBlock | null {
-  const match = aiResponse.match(/```([\w+-]*)[ \t]*\r?\n([\s\S]*?)```/);
-  if (!match) {
-    return null;
+  const fencedMatches = Array.from(
+    aiResponse.matchAll(/```([\w+-]*)[ \t]*(?:\r?\n|\s)([\s\S]*?)```/g)
+  );
+  if (fencedMatches.length > 0) {
+    let best: ExtractedCodeBlock | null = null;
+    for (const m of fencedMatches) {
+      const code = m[2].replace(/\r\n/g, '\n').replace(/\n+$/, '');
+      if (!code.trim()) {
+        continue;
+      }
+      if (!best || code.length > best.code.length) {
+        best = { lang: (m[1] || '').toLowerCase(), code };
+      }
+    }
+    if (best) {
+      return best;
+    }
   }
-  const code = match[2].replace(/\r\n/g, '\n').replace(/\n+$/, '');
-  if (!code.trim()) {
-    return null;
+
+  // Handle unclosed trailing code fence from truncated/small local model outputs
+  const unclosed = aiResponse.match(/```([\w+-]*)[ \t]*\r?\n([\s\S]+)$/);
+  if (unclosed && unclosed[2].trim()) {
+    return {
+      lang: (unclosed[1] || '').toLowerCase(),
+      code: unclosed[2].replace(/\r\n/g, '\n').replace(/\n+$/, ''),
+    };
   }
-  return {
-    lang: (match[1] || '').toLowerCase(),
-    code,
-  };
+
+  // Handle raw code emitted without markdown backticks by small local models
+  const trimmed = aiResponse.trim();
+  if (
+    /^(?:import\s+\w+|from\s+\w+\s+import|def\s+\w+\(|async\s+def\s+\w+\(|class\s+\w+|function\s+\w+|export\s+|const\s+\w+\s*=)/m.test(
+      trimmed
+    ) &&
+    !/^(?:Here is|Sure|Certainly|To fix|The error|Explanation)/i.test(trimmed)
+  ) {
+    return {
+      lang: /\bdef\s+\w+|\bfrom\s+\w+\s+import\b/.test(trimmed) ? 'python' : '',
+      code: aiResponse.replace(/\r\n/g, '\n').replace(/\n+$/, ''),
+    };
+  }
+
+  return null;
 }
 
 function applyUnifiedDiff(originalText: string, diffText: string): string | null {
@@ -259,8 +313,10 @@ async function closeDiffTabsForUri(previewUri: vscode.Uri): Promise<void> {
   for (const group of vscode.window.tabGroups.all) {
     for (const tab of group.tabs) {
       if (
-        tab.input instanceof vscode.TabInputTextDiff &&
-        tab.input.modified.toString() === target
+        (tab.input instanceof vscode.TabInputTextDiff &&
+          (tab.input.original.toString() === target ||
+            tab.input.modified.toString() === target)) ||
+        (tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === target)
       ) {
         await vscode.window.tabGroups.close(tab, true);
       }
@@ -268,86 +324,203 @@ async function closeDiffTabsForUri(previewUri: vscode.Uri): Promise<void> {
   }
 }
 
-export async function presentResponse(
+async function replaceDocumentText(doc: vscode.TextDocument, text: string): Promise<boolean> {
+  const edit = new vscode.WorkspaceEdit();
+  const lastLine = Math.max(0, doc.lineCount - 1);
+  const fullRange = new vscode.Range(
+    new vscode.Position(0, 0),
+    doc.lineAt(lastLine).range.end
+  );
+  edit.replace(doc.uri, fullRange, text);
+  const applied = await vscode.workspace.applyEdit(edit);
+  if (applied) {
+    await doc.save();
+  }
+  return applied;
+}
+
+async function pickNewWorkspaceUri(suggestedName: string): Promise<vscode.Uri | null> {
+  const rootFolder = vscode.workspace.workspaceFolders?.[0];
+  if (!rootFolder) {
+    return null;
+  }
+  const parsed = path.parse(suggestedName || 'generated.py');
+  for (let i = 0; i < 50; i += 1) {
+    const candidateName = i === 0 ? `${parsed.name}${parsed.ext}` : `${parsed.name}_${i}${parsed.ext}`;
+    const candUri = vscode.Uri.joinPath(rootFolder.uri, candidateName);
+    try {
+      await vscode.workspace.fs.stat(candUri);
+    } catch {
+      return candUri;
+    }
+  }
+  return vscode.Uri.joinPath(rootFolder.uri, `${parsed.name}_${Date.now()}${parsed.ext}`);
+}
+
+export interface PendingDiffProposal {
+  id: string;
+  fileName: string;
+  filePath: string;
+  targetUri: vscode.Uri;
+  originalDoc?: vscode.TextDocument;
+  previewUri: vscode.Uri;
+  originalText: string;
+  proposedFullText: string;
+  existedBefore: boolean;
+  status: 'pending' | 'accepted' | 'declined';
+}
+
+const pendingProposals = new Map<string, PendingDiffProposal>();
+
+export async function stageDiffProposal(
   aiResponse: string,
   taskType: string,
   editor: vscode.TextEditor | undefined,
-  outputChannel: vscode.OutputChannel,
   targetSymbol?: string,
   targetDoc?: vscode.TextDocument
-): Promise<void> {
-  outputChannel.clear();
-  outputChannel.appendLine(`[PrismIDE | ${taskType.toUpperCase()}]`);
-  outputChannel.appendLine('----------------------------------------');
-  outputChannel.appendLine(aiResponse);
-  outputChannel.show(true);
-
-  const originalDoc = targetDoc ?? editor?.document;
-  if (!originalDoc || taskType === 'explain' || taskType === 'scaffold') {
-    return;
-  }
-
-  const shouldOfferDiff =
-    taskType === 'fix_error' ||
-    taskType === 'refactor' ||
-    taskType === 'write_tests' ||
-    taskType === 'general';
-
-  if (!shouldOfferDiff) {
-    return;
+): Promise<PendingDiffProposal | null> {
+  if (taskType === 'scaffold') {
+    return null;
   }
 
   const extracted = extractCodeBlock(aiResponse);
   if (!extracted) {
-    return;
+    return null;
   }
 
-  const originalText = originalDoc.getText().replace(/\r\n/g, '\n');
-  const proposedFullText = buildProposedDocumentText(originalDoc, editor, extracted, targetSymbol);
-
-  if (proposedFullText === originalText) {
-    vscode.window.showInformationMessage('PrismIDE: Proposed code matches the current file.');
-    return;
+  const existingDoc = targetDoc ?? editor?.document;
+  if (existingDoc && taskType === 'explain') {
+    return null;
   }
 
-  const fileName = originalDoc.fileName.split(/[\\/]/).pop() || 'file';
+  if (existingDoc) {
+    const originalText = existingDoc.getText();
+    const normalizedOriginal = originalText.replace(/\r\n/g, '\n');
+    const proposedFullText = buildProposedDocumentText(existingDoc, editor, extracted, targetSymbol);
+
+    if (proposedFullText === normalizedOriginal) {
+      return null;
+    }
+
+    const fileName = existingDoc.fileName.split(/[\\/]/).pop() || 'file';
+    const id = `diff-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const previewUri = vscode.Uri.parse(
+      `${PRISM_DIFF_SCHEME}:/${encodeURIComponent(fileName)}?id=${id}`
+    );
+    prismDiffProvider.set(previewUri, originalText);
+
+    await replaceDocumentText(existingDoc, proposedFullText);
+
+    const proposal: PendingDiffProposal = {
+      id,
+      fileName,
+      filePath: existingDoc.fileName,
+      targetUri: existingDoc.uri,
+      originalDoc: existingDoc,
+      previewUri,
+      originalText,
+      proposedFullText,
+      existedBefore: true,
+      status: 'pending',
+    };
+    pendingProposals.set(id, proposal);
+    return proposal;
+  }
+
+  // No file was open -> create a new file in the workspace directly so user sees it right away
+  const suggestedName = suggestFilenameForBlock(extracted, taskType);
+  const newUri = await pickNewWorkspaceUri(suggestedName);
+  if (!newUri) {
+    return null;
+  }
+
+  await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(newUri, '..'));
+  await vscode.workspace.fs.writeFile(newUri, new TextEncoder().encode(extracted.code));
+  const newDoc = await vscode.workspace.openTextDocument(newUri);
+  await vscode.window.showTextDocument(newDoc, { preview: false });
+
+  const fileName = newDoc.fileName.split(/[\\/]/).pop() || suggestedName;
+  const id = `diff-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const previewUri = vscode.Uri.parse(
-    `${PRISM_DIFF_SCHEME}:/${encodeURIComponent(fileName)}?ts=${Date.now()}`
+    `${PRISM_DIFF_SCHEME}:/${encodeURIComponent(fileName)}?id=${id}`
   );
-  prismDiffProvider.set(previewUri, proposedFullText);
+  prismDiffProvider.set(previewUri, '');
 
+  const proposal: PendingDiffProposal = {
+    id,
+    fileName,
+    filePath: newDoc.fileName,
+    targetUri: newUri,
+    originalDoc: newDoc,
+    previewUri,
+    originalText: '',
+    proposedFullText: extracted.code,
+    existedBefore: false,
+    status: 'pending',
+  };
+  pendingProposals.set(id, proposal);
+  return proposal;
+}
+
+export async function openDiffProposal(proposalId: string): Promise<void> {
+  const proposal = pendingProposals.get(proposalId);
+  if (!proposal) {
+    return;
+  }
+  if (!proposal.existedBefore) {
+    const doc = await vscode.workspace.openTextDocument(proposal.targetUri);
+    await vscode.window.showTextDocument(doc, { preview: false });
+    return;
+  }
+  prismDiffProvider.set(proposal.previewUri, proposal.originalText);
   await vscode.commands.executeCommand(
     'vscode.diff',
-    originalDoc.uri,
-    previewUri,
-    `PrismIDE Proposed Changes (${fileName})`
+    proposal.previewUri,
+    proposal.targetUri,
+    `PrismIDE Review (${proposal.fileName}: Original ↔ Proposed)`
   );
+}
 
-  const choice = await vscode.window.showInformationMessage(
-    `PrismIDE: Review proposed changes for ${fileName}.`,
-    'Accept Changes',
-    'Decline'
-  );
-
+export async function acceptDiffProposal(proposalId: string): Promise<boolean> {
+  const proposal = pendingProposals.get(proposalId);
+  if (!proposal || proposal.status !== 'pending') {
+    return false;
+  }
+  proposal.status = 'accepted';
   try {
-    if (choice === 'Accept Changes') {
-      const edit = new vscode.WorkspaceEdit();
-      const lastLine = Math.max(0, originalDoc.lineCount - 1);
-      const fullRange = new vscode.Range(
-        new vscode.Position(0, 0),
-        originalDoc.lineAt(lastLine).range.end
-      );
-      edit.replace(originalDoc.uri, fullRange, proposedFullText);
-      const applied = await vscode.workspace.applyEdit(edit);
-      if (applied) {
-        await originalDoc.save();
-        vscode.window.showInformationMessage(`PrismIDE: Applied and saved changes to ${fileName}.`);
-      } else {
-        vscode.window.showWarningMessage(`PrismIDE: Failed to apply edits to ${fileName}.`);
+    if (proposal.originalDoc && proposal.originalDoc.isDirty) {
+      await proposal.originalDoc.save();
+    }
+    vscode.window.showInformationMessage(`PrismIDE: Accepted changes in ${proposal.fileName}.`);
+    return true;
+  } finally {
+    await closeDiffTabsForUri(proposal.previewUri);
+    prismDiffProvider.delete(proposal.previewUri);
+  }
+}
+
+export async function declineDiffProposal(proposalId: string): Promise<void> {
+  const proposal = pendingProposals.get(proposalId);
+  if (!proposal || proposal.status !== 'pending') {
+    return;
+  }
+  proposal.status = 'declined';
+  try {
+    if (proposal.existedBefore) {
+      const doc = proposal.originalDoc ?? (await vscode.workspace.openTextDocument(proposal.targetUri));
+      await replaceDocumentText(doc, proposal.originalText);
+      vscode.window.showInformationMessage(`PrismIDE: Reverted ${proposal.fileName} to original.`);
+    } else {
+      await closeDiffTabsForUri(proposal.targetUri);
+      try {
+        await vscode.workspace.fs.delete(proposal.targetUri, { useTrash: false });
+      } catch {
+        // ignore if already removed
       }
+      vscode.window.showInformationMessage(`PrismIDE: Declined and removed ${proposal.fileName}.`);
     }
   } finally {
-    await closeDiffTabsForUri(previewUri);
-    prismDiffProvider.delete(previewUri);
+    await closeDiffTabsForUri(proposal.previewUri);
+    prismDiffProvider.delete(proposal.previewUri);
   }
 }

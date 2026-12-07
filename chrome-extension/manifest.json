@@ -9,8 +9,12 @@
   ],
   "content_scripts": [
     {
-      "matches": ["https://gemini.google.com/*"],
-      "js": ["gemini_bridge.js"],
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "gemini_bridge.js"
+      ],
       "run_at": "document_idle"
     }
   ]

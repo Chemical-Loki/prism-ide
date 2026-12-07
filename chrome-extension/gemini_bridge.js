@@ -1,7 +1,33 @@
 const BACKEND_URL = "http://127.0.0.1:8000";
 let isBusy = false;
+let backendOfflineLogged = false;
+let modelsReported = false;
 
-console.log("[PrismIDE] Gemini DOM bridge active (mode picker + scaffold stream guard enabled).");
+console.log("[PrismIDE] Gemini DOM bridge active (MV3 worker fetch + resilient model router).");
+
+async function bridgeFetch(path, options = {}) {
+  const url = `${BACKEND_URL}${path}`;
+  if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
+    const resp = await chrome.runtime.sendMessage({
+      type: "PRISM_FETCH",
+      url,
+      options,
+    });
+    if (!resp) {
+      throw new Error("Chrome extension background worker did not respond (reload extension).");
+    }
+    if (resp.error) {
+      throw new Error(resp.error);
+    }
+    return {
+      ok: resp.ok,
+      status: resp.status,
+      json: async () => JSON.parse(resp.text || "{}"),
+      text: async () => resp.text || "",
+    };
+  }
+  return fetch(url, options);
+}
 
 function findPromptEditor() {
   return (
@@ -32,18 +58,34 @@ function findModelPickerButton() {
   );
 }
 
+function getOpenMenuItems() {
+  return Array.from(
+    document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], mat-option')
+  );
+}
+
+async function closeDropdownMenu() {
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await new Promise((r) => setTimeout(r, 80));
+  if (getOpenMenuItems().length > 0 && document.body) {
+    document.body.click();
+  }
+}
+
 async function readDropdownOptions(openMenu = true) {
   const pickerBtn = findModelPickerButton();
   if (!pickerBtn) return [];
 
-  if (openMenu) {
+  if (openMenu && getOpenMenuItems().length === 0) {
     pickerBtn.click();
-    await new Promise((r) => setTimeout(r, 250));
+    for (let i = 0; i < 12; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+      if (getOpenMenuItems().length > 0) break;
+    }
   }
 
-  const items = Array.from(
-    document.querySelectorAll('[role="menuitem"], [role="menuitemradio"], mat-option')
-  );
+  const items = getOpenMenuItems();
+  const seen = new Set();
 
   return items
     .map((el) => {
@@ -51,56 +93,112 @@ async function readDropdownOptions(openMenu = true) {
       const disabled =
         el.getAttribute("aria-disabled") === "true" ||
         el.hasAttribute("disabled") ||
+        el.classList.contains("mat-mdc-menu-item-disabled") ||
         Boolean(el.querySelector('mat-icon[fonticon="lock"]'));
       return { el, label, enabled: !disabled };
     })
-    .filter(
-      (item) =>
-        item.label.length > 0 &&
-        item.label.length < 40 &&
-        !/upload|drive|photos|image|canvas|deep research/i.test(item.label)
-    );
+    .filter((item) => {
+      if (
+        item.label.length === 0 ||
+        item.label.length >= 40 ||
+        /upload|drive|photos|image|canvas|deep research/i.test(item.label)
+      ) {
+        return false;
+      }
+      const key = item.label.toLowerCase();
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
 }
 
 async function discoverAndReportModels() {
+  if (isBusy) return false;
+  const editor = findPromptEditor();
+  if (editor && document.activeElement === editor) return false;
+
   try {
     const options = await readDropdownOptions(true);
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    if (!options.length) return;
+    await closeDropdownMenu();
+    if (!options.length) return false;
 
-    await fetch(`${BACKEND_URL}/bridge/capabilities`, {
+    const res = await bridgeFetch("/bridge/capabilities", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         models: options.map(({ label, enabled }) => ({ label, enabled })),
       }),
     });
-    console.log("[PrismIDE] Discovered Gemini models:", options.map((o) => o.label));
+    if (res.ok) {
+      modelsReported = true;
+      console.log("[PrismIDE] Discovered Gemini models:", options.map((o) => o.label));
+      return true;
+    }
   } catch (err) {
-    console.warn("[PrismIDE] Could not read model dropdown:", err);
+    const msg = err ? String(err.message || err) : "";
+    if (!/failed to fetch|err_connection_refused|networkerror/i.test(msg)) {
+      console.warn("[PrismIDE] Could not read model dropdown:", err);
+    }
   }
+  return false;
 }
 
-async function ensureModelSelected(targetLabel) {
-  if (!targetLabel) return;
-  const pickerBtn = findModelPickerButton();
-  if (!pickerBtn) return;
+function labelsMatch(a, b) {
+  const x = (a || "").trim().toLowerCase();
+  const y = (b || "").trim().toLowerCase();
+  if (!x || !y) return false;
+  return x === y || x.includes(y) || y.includes(x);
+}
 
-  if ((pickerBtn.innerText || "").toLowerCase().includes(targetLabel.toLowerCase())) {
-    return;
+function pickFallbackByTier(options, tier) {
+  const enabled = options.filter((o) => o.enabled);
+  if (!enabled.length) return null;
+  const patterns =
+    tier === "deep"
+      ? [/\bpro\b/i, /\bthinking\b/i, /\bdeep\b/i, /\breasoning\b/i, /\bcarbon\b/i, /\bneon\b/i]
+      : [/\bflash[- ]?lite\b/i, /\bfast\b/i, /\bflash\b/i, /\bhydrogen\b/i, /\bauto\b/i];
+  for (const pat of patterns) {
+    const hit = enabled.find((o) => pat.test(o.label));
+    if (hit) return hit;
   }
+  return enabled[0];
+}
 
-  const options = await readDropdownOptions(true);
-  const match = options.find(
-    (o) => o.enabled && o.label.toLowerCase().includes(targetLabel.toLowerCase())
-  );
+async function ensureModelSelected(targetLabel, complexityTier = "balanced") {
+  if (!targetLabel && !complexityTier) return;
+  try {
+    const pickerBtn = findModelPickerButton();
+    if (!pickerBtn) return;
 
-  if (match) {
-    match.el.click();
-    await new Promise((r) => setTimeout(r, 250));
-    console.log(`[PrismIDE] Switched Gemini model to: ${match.label}`);
-  } else {
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    const currentLabel = (pickerBtn.innerText || pickerBtn.textContent || "").trim();
+    if (targetLabel && labelsMatch(currentLabel, targetLabel)) {
+      return;
+    }
+
+    const options = await readDropdownOptions(true);
+    if (!options.length) {
+      await closeDropdownMenu();
+      return;
+    }
+
+    let match = targetLabel
+      ? options.find((o) => o.enabled && labelsMatch(o.label, targetLabel))
+      : null;
+
+    if (!match) {
+      match = pickFallbackByTier(options, complexityTier);
+    }
+
+    if (match && !labelsMatch(currentLabel, match.label)) {
+      match.el.click();
+      await new Promise((r) => setTimeout(r, 250));
+      console.log(`[PrismIDE] Switched Gemini model to: ${match.label}`);
+    } else {
+      await closeDropdownMenu();
+    }
+  } catch (err) {
+    console.warn("[PrismIDE] Model switch skipped safely:", err);
+    await closeDropdownMenu();
   }
 }
 
@@ -180,13 +278,13 @@ function isStillGenerating() {
   );
 }
 
-async function injectAndWaitForGemini(promptText, targetModel) {
+async function injectAndWaitForGemini(promptText, targetModel, complexityTier) {
   const editor = findPromptEditor();
   if (!editor) {
     throw new Error("Gemini prompt input box not found on page.");
   }
 
-  await ensureModelSelected(targetModel);
+  await ensureModelSelected(targetModel, complexityTier);
 
   const previousResponse = getLatestModelResponseText();
   const isScaffoldJob = promptText.includes("[TASK: SCAFFOLD_PROJECT]");
@@ -265,24 +363,35 @@ async function injectAndWaitForGemini(promptText, targetModel) {
 
 async function pollLoop() {
   if (isBusy) return;
+  let activeJobId = null;
   try {
-    const res = await fetch(`${BACKEND_URL}/dispatch/next`);
+    const res = await bridgeFetch("/dispatch/next");
     if (!res.ok) return;
+    if (backendOfflineLogged) {
+      backendOfflineLogged = false;
+      console.log("[PrismIDE] Connected to local backend at " + BACKEND_URL);
+      void discoverAndReportModels();
+    } else if (!modelsReported) {
+      void discoverAndReportModels();
+    }
+
     const data = await res.json();
     if (!data.has_job || !data.job) return;
 
     isBusy = true;
     const job = data.job;
+    activeJobId = job.job_id;
     console.log(
-      `[PrismIDE] Executing job ${job.job_id} (target model: ${job.target_model || "default"})...`
+      `[PrismIDE] Executing job ${job.job_id} (target model: ${job.target_model || "default"} | tier: ${job.complexity_tier || "auto"})...`
     );
 
     const aiResponse = await injectAndWaitForGemini(
       job.assembled_prompt,
-      job.target_model
+      job.target_model,
+      job.complexity_tier
     );
 
-    await fetch(`${BACKEND_URL}/dispatch/result`, {
+    await bridgeFetch("/dispatch/result", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -293,11 +402,37 @@ async function pollLoop() {
     });
     console.log(`[PrismIDE] Completed and cached job ${job.job_id}.`);
   } catch (err) {
-    console.error("[PrismIDE] Bridge error:", err);
+    const msg = err ? String(err.message || err) : "";
+    if (/failed to fetch|err_connection_refused|networkerror/i.test(msg)) {
+      modelsReported = false;
+      if (!backendOfflineLogged) {
+        backendOfflineLogged = true;
+        console.warn(`[PrismIDE] Backend unreachable at ${BACKEND_URL}. Start uvicorn to enable dispatch.`);
+      }
+    } else {
+      console.error("[PrismIDE] Bridge error:", err);
+      if (activeJobId) {
+        try {
+          await bridgeFetch("/dispatch/result", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              job_id: activeJobId,
+              ai_response: "",
+              provider: "gemini_web",
+              error: msg || "Chrome bridge execution failed",
+            }),
+          });
+        } catch {
+          // ignore secondary reporting errors
+        }
+      }
+    }
   } finally {
     isBusy = false;
   }
 }
 
-setTimeout(discoverAndReportModels, 2000);
+setTimeout(() => void discoverAndReportModels(), 2000);
+setTimeout(() => { if (!modelsReported) void discoverAndReportModels(); }, 5500);
 setInterval(pollLoop, 600);

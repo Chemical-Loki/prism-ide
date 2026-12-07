@@ -1,7 +1,7 @@
 import os
 import re
 from typing import Any
-from ast_slicer import slice_code_context, slice_for_error_audit
+from ast_slicer import slice_for_error_audit
 
 # Add "scaffold" into TASK_DIRECTIVES:
 TASK_DIRECTIVES: dict[str, str] = {
@@ -21,7 +21,7 @@ TASK_DIRECTIVES: dict[str, str] = {
         "Explain how the target symbol works concisely in bullet points, highlighting inputs, side effects, and edge cases."
     ),
     "scaffold": (
-        "Generate a complete, runnable project structure as a strict JSON manifest."
+        "Generate a complete, runnable project structure using <<<PRISM_META>>> and <<<PRISM_FILE>>> blocks."
     ),
     "general": (
         "Answer directly using the provided AST code context. Keep code snippets minimal and exact."
@@ -79,6 +79,12 @@ def build_assembled_prompt(
         f"[CONTEXT: {os.path.basename(filename)} | Symbol: {target_symbol} | Mode: {mode}]",
         f"```\n{sliced_code}\n```",
     ]
+
+    if re.search(r"\b(\d+|two|three|four|five|multiple|both|separate)\s+files?\b|imports?\s+the\s+other", user_prompt, re.I):
+        sections.append(
+            "[MULTI-FILE OUTPUT FORMAT]\n"
+            "If creating or editing multiple files, output EVERY file inside <<<PRISM_FILE: relative/path.ext>>> ... <<<END_PRISM_FILE>>> blocks."
+        )
 
     # Attach cross-file caller/callee context if a stderr traceback was supplied
     cross_file_frames: list[dict[str, Any]] = []
@@ -154,7 +160,7 @@ def build_scaffold_prompt(
         "<<<END_PRISM_FILE>>>\n"
         "```\n\n"
         "[RULES]\n"
-        "1. Include all required config/dependency files (requirements.txt, package.json, .gitignore, README.md) and clean, modular entrypoints.\n"
+        "1. Output every requested file cleanly; include config/dependency files (e.g. requirements.txt, package.json) when building a full project.\n"
         "2. Write complete, runnable implementations—never emit TODO placeholders.\n"
         "3. Every file MUST start with <<<PRISM_FILE: relative/path>>> and end with <<<END_PRISM_FILE>>>.\n\n"
         f"[USER REQUEST]\n{user_prompt.strip()}"

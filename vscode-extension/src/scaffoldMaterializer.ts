@@ -13,50 +13,65 @@ export interface ScaffoldManifest {
   files: ScaffoldFile[];
 }
 
-export async function materializeScaffold(
+export async function runCommandInTerminal(projectName: string, command: string): Promise<void> {
+  if (!command.trim()) {
+    return;
+  }
+  const terminal = vscode.window.createTerminal(`PrismIDE: ${projectName}`);
+  terminal.show();
+  terminal.sendText(command);
+}
+
+export interface StagedScaffold {
+  id: string;
+  manifest: ScaffoldManifest;
+  rootUri: vscode.Uri;
+  writtenFiles: string[];
+  previousContents: Map<string, Uint8Array | null>;
+  status: 'pending' | 'accepted' | 'declined';
+}
+
+const stagedScaffolds = new Map<string, StagedScaffold>();
+
+export async function stageScaffoldFiles(
   manifest: ScaffoldManifest,
   outputChannel?: vscode.OutputChannel
-): Promise<number> {
+): Promise<StagedScaffold | null> {
   const rootFolder = vscode.workspace.workspaceFolders?.[0];
   if (!rootFolder) {
     vscode.window.showErrorMessage('PrismIDE: Open a target folder in VS Code before scaffolding a project.');
-    return 0;
+    return null;
   }
-
   if (!manifest.files.length) {
-    vscode.window.showWarningMessage('PrismIDE: Scaffold manifest contained no files to write.');
-    return 0;
-  }
-
-  const previewList = manifest.files.map((f) => f.path).slice(0, 6).join(', ');
-  const extraCount = manifest.files.length > 6 ? ` (+${manifest.files.length - 6} more)` : '';
-  const approval = await vscode.window.showInformationMessage(
-    `PrismIDE: Create ${manifest.files.length} files for "${manifest.project_name}" in "${rootFolder.name}"? (${previewList}${extraCount})`,
-    { modal: true },
-    'Approve & Write Files'
-  );
-  if (approval !== 'Approve & Write Files') {
-    vscode.window.showInformationMessage('PrismIDE: Scaffold cancelled. No files were written.');
-    return 0;
+    return null;
   }
 
   const encoder = new TextEncoder();
-  const createdFiles: string[] = [];
+  const writtenFiles: string[] = [];
+  const previousContents = new Map<string, Uint8Array | null>();
 
   for (const file of manifest.files) {
     const normalizedRel = path.normalize(file.path).replace(/^(\.\.(\/|\\|$))+/, '');
     const targetUri = vscode.Uri.joinPath(rootFolder.uri, normalizedRel);
-    const parentDirUri = vscode.Uri.joinPath(targetUri, '..');
 
-    await vscode.workspace.fs.createDirectory(parentDirUri);
+    let prev: Uint8Array | null = null;
+    try {
+      prev = await vscode.workspace.fs.readFile(targetUri);
+    } catch {
+      prev = null;
+    }
+    previousContents.set(normalizedRel, prev);
+
+    await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(targetUri, '..'));
     await vscode.workspace.fs.writeFile(targetUri, encoder.encode(file.content));
-    createdFiles.push(normalizedRel);
+    writtenFiles.push(normalizedRel);
   }
 
-  if (createdFiles.length > 0) {
-    const firstUri = vscode.Uri.joinPath(rootFolder.uri, createdFiles[0]);
-    const doc = await vscode.workspace.openTextDocument(firstUri);
-    await vscode.window.showTextDocument(doc);
+  const openCount = Math.min(3, writtenFiles.length);
+  for (let i = openCount - 1; i >= 0; i -= 1) {
+    const fileUri = vscode.Uri.joinPath(rootFolder.uri, writtenFiles[i]);
+    const doc = await vscode.workspace.openTextDocument(fileUri);
+    await vscode.window.showTextDocument(doc, { preview: false, preserveFocus: i > 0 });
   }
 
   const setupCmds = (manifest.setup_commands || []).filter((c) => c.trim().length > 0);
@@ -64,58 +79,76 @@ export async function materializeScaffold(
 
   if (outputChannel) {
     outputChannel.appendLine('============================================================');
-    outputChannel.appendLine(`[PrismIDE | SCAFFOLD COMPLETE] Project: ${manifest.project_name}`);
+    outputChannel.appendLine(`[PrismIDE | SCAFFOLD STAGED] Project: ${manifest.project_name}`);
     outputChannel.appendLine(`Workspace Root: ${rootFolder.uri.fsPath}`);
-    outputChannel.appendLine(`Created Files (${createdFiles.length}):`);
-    for (const relPath of createdFiles) {
+    outputChannel.appendLine(`Files written (${writtenFiles.length}):`);
+    for (const relPath of writtenFiles) {
       outputChannel.appendLine(`  - ${relPath}`);
     }
-    outputChannel.appendLine('');
-    outputChannel.appendLine('Terminal Setup & Run Instructions:');
     if (setupCmds.length > 0) {
-      outputChannel.appendLine('  Setup:');
-      for (const cmd of setupCmds) {
-        outputChannel.appendLine(`    ${cmd}`);
-      }
-    } else {
-      outputChannel.appendLine('  Setup: (no extra setup commands required)');
+      outputChannel.appendLine('  Setup: ' + setupCmds.join(' && '));
     }
     if (runCmd) {
-      outputChannel.appendLine('  Run / Entrypoint:');
-      outputChannel.appendLine(`    ${runCmd}`);
+      outputChannel.appendLine('  Run: ' + runCmd);
     }
     outputChannel.appendLine('============================================================');
-    outputChannel.show(true);
   }
 
-  if (setupCmds.length > 0) {
-    const cmd = setupCmds.join(' && ');
-    const choice = await vscode.window.showInformationMessage(
-      `PrismIDE scaffolded "${manifest.project_name}" (${createdFiles.length} files). Run setup (${cmd})?`,
-      'Run Setup',
-      'Skip'
-    );
-    if (choice === 'Run Setup') {
-      const terminal = vscode.window.createTerminal(`PrismIDE: ${manifest.project_name}`);
-      terminal.show();
-      terminal.sendText(cmd);
-    }
-  } else if (runCmd) {
-    const choice = await vscode.window.showInformationMessage(
-      `PrismIDE scaffolded "${manifest.project_name}" (${createdFiles.length} files). Run "${runCmd}"?`,
-      'Run App',
-      'Dismiss'
-    );
-    if (choice === 'Run App') {
-      const terminal = vscode.window.createTerminal(`PrismIDE: ${manifest.project_name}`);
-      terminal.show();
-      terminal.sendText(runCmd);
-    }
-  } else {
-    vscode.window.showInformationMessage(
-      `PrismIDE scaffolded "${manifest.project_name}" (${createdFiles.length} files created).`
-    );
-  }
+  const id = `scaf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const staged: StagedScaffold = {
+    id,
+    manifest,
+    rootUri: rootFolder.uri,
+    writtenFiles,
+    previousContents,
+    status: 'pending',
+  };
+  stagedScaffolds.set(id, staged);
+  return staged;
+}
 
-  return createdFiles.length;
+export async function acceptStagedScaffold(scaffoldId: string): Promise<number> {
+  const staged = stagedScaffolds.get(scaffoldId);
+  if (!staged || staged.status !== 'pending') {
+    return 0;
+  }
+  staged.status = 'accepted';
+  staged.previousContents.clear();
+  vscode.window.showInformationMessage(
+    `PrismIDE: Accepted "${staged.manifest.project_name}" (${staged.writtenFiles.length} files).`
+  );
+  return staged.writtenFiles.length;
+}
+
+export async function declineStagedScaffold(scaffoldId: string): Promise<void> {
+  const staged = stagedScaffolds.get(scaffoldId);
+  if (!staged || staged.status !== 'pending') {
+    return;
+  }
+  staged.status = 'declined';
+
+  for (const relPath of staged.writtenFiles) {
+    const targetUri = vscode.Uri.joinPath(staged.rootUri, relPath);
+    const prev = staged.previousContents.get(relPath);
+    if (prev === null || prev === undefined) {
+      for (const group of vscode.window.tabGroups.all) {
+        for (const tab of group.tabs) {
+          if (tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === targetUri.toString()) {
+            await vscode.window.tabGroups.close(tab, true);
+          }
+        }
+      }
+      try {
+        await vscode.workspace.fs.delete(targetUri, { useTrash: false });
+      } catch {
+        // ignore
+      }
+    } else {
+      await vscode.workspace.fs.writeFile(targetUri, prev);
+    }
+  }
+  staged.previousContents.clear();
+  vscode.window.showInformationMessage(
+    `PrismIDE: Declined "${staged.manifest.project_name}" and reverted files.`
+  );
 }

@@ -20,3 +20,6 @@ out/
 # VS Code Packaging & OS Artifacts
 *.vsix
 .DS_Store
+.env
+*.log
+.prismide/

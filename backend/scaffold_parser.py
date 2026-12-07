@@ -23,6 +23,112 @@ def sanitize_relative_path(raw_path: str) -> str:
     return normalized
 
 
+_MD_FILE_FENCE_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:#{1,6}[ \t]*|\*\*|[-*]|\d+\.|File(?:\s+\d+)?:|[ \t]|`)*([A-Za-z0-9_.\-/]+\.[A-Za-z0-9_+-]+)(?:`|\*\*|:|[ \t])*\r?\n```[\w+-]*[ \t]*\r?\n([\s\S]*?)```",
+    re.MULTILINE,
+)
+
+_FENCE_BLOCK_RE = re.compile(r"```([\w+-]*)[ \t]*\r?\n([\s\S]*?)```")
+_FIRST_LINE_PATH_RE = re.compile(
+    r"^[ \t]*(?:#|//|/\*|--)[ \t]*(?:File(?:\s+\d+)?:[ \t]*)?`?([A-Za-z0-9_.\-/]+\.[A-Za-z0-9_+-]+)`?[ \t]*(?:\*/)?[ \t]*$"
+)
+
+_LANG_TO_DEFAULT_FILE: dict[str, str] = {
+    "python": "main.py",
+    "py": "main.py",
+    "javascript": "index.js",
+    "js": "index.js",
+    "typescript": "index.ts",
+    "ts": "index.ts",
+    "html": "index.html",
+    "css": "styles.css",
+    "json": "config.json",
+    "bash": "run.sh",
+    "sh": "run.sh",
+}
+
+
+def _extract_markdown_code_files(raw_response: str, allow_single_fallback: bool = True) -> list[dict[str, str]]:
+    """Fallback parser for local LLMs that emit Markdown file headers or comment-labeled code fences."""
+    files: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw_path, content in _MD_FILE_FENCE_RE.findall(raw_response):
+        try:
+            safe_path = sanitize_relative_path(raw_path)
+        except ValueError:
+            continue
+        if safe_path in seen:
+            continue
+        seen.add(safe_path)
+        files.append({"path": safe_path, "content": content.rstrip("\r\n")})
+
+    if files:
+        return files
+
+    # Also detect fences whose first comment line names the file, e.g. "# utils.py" or "// main.ts"
+    for _lang, block_body in _FENCE_BLOCK_RE.findall(raw_response):
+        body_lines = block_body.splitlines()
+        if not body_lines:
+            continue
+        m = _FIRST_LINE_PATH_RE.match(body_lines[0])
+        if m:
+            try:
+                safe_path = sanitize_relative_path(m.group(1))
+            except ValueError:
+                continue
+            if safe_path in seen:
+                continue
+            seen.add(safe_path)
+            cleaned_body = "\n".join(body_lines[1:]).lstrip("\r\n").rstrip("\r\n")
+            if cleaned_body or len(body_lines) == 1:
+                files.append({"path": safe_path, "content": cleaned_body or block_body.rstrip("\r\n")})
+
+    if files:
+        return files
+
+    if not allow_single_fallback:
+        return []
+
+    single = re.search(r"```([\w+-]*)[ \t]*\r?\n([\s\S]*?)```", raw_response)
+    if single and single.group(2).strip():
+        lang = single.group(1).strip().lower()
+        default_name = _LANG_TO_DEFAULT_FILE.get(lang, "main.py")
+        return [{"path": default_name, "content": single.group(2).rstrip("\r\n")}]
+    return []
+
+
+def extract_multifile_manifest(raw_response: str) -> dict[str, Any] | None:
+    """Extracts a multi-file manifest from general/fix/refactor responses containing >=2 files or PRISM_FILE blocks."""
+    text = raw_response.strip()
+    if not text:
+        return None
+    if FILE_BLOCK_RE.search(text):
+        try:
+            return parse_scaffold_manifest(text)
+        except ValueError:
+            return None
+
+    md_files = _extract_markdown_code_files(text, allow_single_fallback=False)
+    if len(md_files) >= 2:
+        return {
+            "project_name": "prism-multifile-edit",
+            "setup_commands": _infer_setup_commands(md_files),
+            "run_command": _infer_run_command(md_files),
+            "files": md_files,
+        }
+    return None
+
+
+def _infer_setup_commands(files: list[dict[str, str]]) -> list[str]:
+    paths = {f["path"] for f in files}
+    cmds: list[str] = []
+    if "requirements.txt" in paths:
+        cmds.append("pip install -r requirements.txt")
+    elif "package.json" in paths:
+        cmds.append("npm install")
+    return cmds
+
+
 def _infer_run_command(files: list[dict[str, str]]) -> str:
     """Infers a reasonable entrypoint command when the LLM omits run_command."""
     paths = [f["path"] for f in files]
@@ -111,6 +217,14 @@ def parse_scaffold_manifest(raw_response: str) -> dict[str, Any]:
     try:
         data = json.loads(text, strict=False)
     except json.JSONDecodeError as exc:
+        markdown_files = _extract_markdown_code_files(raw_response)
+        if markdown_files:
+            return {
+                "project_name": "prism-scaffold-app",
+                "setup_commands": _infer_setup_commands(markdown_files),
+                "run_command": _infer_run_command(markdown_files),
+                "files": markdown_files,
+            }
         raise ValueError(f"Invalid scaffold manifest: {exc}") from exc
 
     if not isinstance(data, dict):
