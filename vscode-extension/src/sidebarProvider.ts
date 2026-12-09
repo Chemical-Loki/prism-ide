@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as crypto from 'crypto';
 import {
+  cancelBackendJob,
   clearBackendCache,
   deleteLocalModel,
   detectApiKey,
@@ -36,6 +37,7 @@ import {
   acceptTerminalCommand,
   declineStagedScaffold,
   declineTerminalCommand,
+  extractLocalhostUrls,
   PendingTerminalCommand,
   stageScaffoldFiles,
   stageTerminalCommand,
@@ -56,6 +58,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   private previewTimer: NodeJS.Timeout | undefined;
   private pullTimers = new Set<NodeJS.Timeout>();
   private proposalCacheMeta = new Map<string, { prompt: string; slicedCode: string; taskType: string }>();
+  private activeRequests = new Map<string, { controller: AbortController; jobId?: string }>();
   private disposables: vscode.Disposable[] = [];
 
   constructor(
@@ -553,6 +556,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
             command: termRes.command,
             exitCode: termRes.exitCode,
             output: termRes.combinedOutput,
+            urls: termRes.urls,
           });
           if (termRes.exitCode !== 0) {
             if (meta) {
@@ -584,6 +588,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
           cmdId,
           status: resolved ? 'accepted' : 'declined',
           command: resolved?.command || '',
+          urls: resolved?.urls || [],
         });
         break;
       }
@@ -605,6 +610,27 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       }
       case 'runPrompt': {
         await this.executeFromWebview(msg);
+        break;
+      }
+      case 'cancelPrompt': {
+        const reqId = String(msg.requestId || '');
+        const active = this.activeRequests.get(reqId);
+        if (active) {
+          active.controller.abort();
+          if (active.jobId) {
+            void cancelBackendJob(backendUrl, active.jobId);
+          }
+          this.activeRequests.delete(reqId);
+        }
+        this.statusBar.updateIdle();
+        this.post({ type: 'taskCancelled', requestId: reqId });
+        break;
+      }
+      case 'openExternalUrl': {
+        const rawUrl = String(msg.url || '').trim();
+        if (/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[a-z0-9.-]+)(:\d+)?/i.test(rawUrl)) {
+          await vscode.env.openExternal(vscode.Uri.parse(rawUrl));
+        }
         break;
       }
     }
@@ -631,6 +657,9 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       }
     }
 
+    const controller = new AbortController();
+    this.activeRequests.set(requestId, { controller });
+
     this.statusBar.setWorking('Processing prompt');
     this.post({ type: 'taskStarted', requestId, phase: 'Slicing context...' });
 
@@ -645,11 +674,17 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         providerMode: activeMode,
         ollamaModel: getOllamaModel(),
         apiKey: apiKey || undefined,
+        signal: controller.signal,
+        onJobQueued: (jobId) => {
+          const entry = this.activeRequests.get(requestId);
+          if (entry) entry.jobId = jobId;
+        },
         onPhase: (phase) => {
           this.statusBar.setWorking(phase);
           this.post({ type: 'taskPhase', requestId, phase });
         },
       });
+      this.activeRequests.delete(requestId);
 
       this.statusBar.recordResult(
         result.tokensSaved,
@@ -760,12 +795,20 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
           diffProposal: diffProposalData,
           scaffold: scaffoldData,
           terminalProposals,
+          detectedUrls: extractLocalhostUrls(
+            [result.aiResponse || '', ...(result.terminalCommands || [])].join('\n')
+          ),
         },
       });
 
       await this.refreshStatusAndContext();
     } catch (err: any) {
+      this.activeRequests.delete(requestId);
       this.statusBar.updateIdle();
+      if (err?.name === 'AbortError') {
+        this.post({ type: 'taskCancelled', requestId });
+        return;
+      }
       this.post({
         type: 'taskFailed',
         requestId,
@@ -1447,6 +1490,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     <div class="input-row">
       <textarea id="promptInput" placeholder="Ask PrismIDE to fix, refactor, explain, test, or scaffold..."></textarea>
       <button id="sendBtn" class="send-btn">Send</button>
+      <button id="stopBtn" class="btn-secondary" style="display:none;height:36px;padding:0 12px;color:var(--err);border-color:rgba(248,113,113,0.45);">Stop</button>
     </div>
   </div>
 </div>
@@ -1460,6 +1504,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   let useFullFile = false;
   let forceRefreshNext = false;
   let isSending = false;
+  let activeRequestId = null;
   const saveableCodes = {};
 
   const healthDot = document.getElementById('healthDot');
@@ -1486,6 +1531,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   const terminalCmdInput = document.getElementById('terminalCmdInput');
   const stageTerminalBtn = document.getElementById('stageTerminalBtn');
   const sendBtn = document.getElementById('sendBtn');
+  const stopBtn = document.getElementById('stopBtn');
 
   function esc(str) {
     return String(str || '')
@@ -1538,16 +1584,28 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     let s = esc(str);
     s = s.replace(/\`([^\`]+)\`/g, '<code class="inline">$1</code>');
     s = s.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
+    s = s.replace(
+      /(https?:\\/\\/(?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0)(?::\\d+)?(?:\\/[^\\s<"')]*)?)/gi,
+      '<button class="link-btn" data-open-url="$1">$1</button>'
+    );
     return s;
+  }
+
+  function renderUrlChipsHtml(urls) {
+    if (!urls || !urls.length) return '';
+    return '<div class="file-chips" style="margin-top:6px;">' +
+      urls.map((u) => '<button class="file-chip" style="color:var(--accent);border-color:rgba(56,189,248,0.45);" data-open-url="' + esc(u) + '">Open ' + esc(u) + '</button>').join('') +
+      '</div>';
   }
 
   function renderTerminalCardHtml(tp) {
     return '<div class="action-card" id="term-card-' + esc(tp.id) + '">' +
       '<div class="action-title">' +
-        '<span>Terminal Command (' + esc(tp.label || 'PrismIDE Terminal') + ')</span>' +
+        '<span>Terminal Command (' + esc(tp.label || 'PrismIDE') + ')</span>' +
         '<span class="term-status" style="color:var(--warn);">Approval required</span>' +
       '</div>' +
       '<pre style="margin:6px 0;padding:6px 8px;border-radius:4px;font-size:11px;">' + esc(tp.command) + '</pre>' +
+      renderUrlChipsHtml(tp.urls) +
       '<div class="btn-row term-btns">' +
         '<button class="btn-primary" data-term-action="accept" data-cmd-id="' + esc(tp.id) + '">Accept</button>' +
         '<button class="btn-secondary" data-term-action="decline" data-cmd-id="' + esc(tp.id) + '">Decline</button>' +
@@ -1596,6 +1654,14 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     contextLabel.innerHTML = '<strong>' + esc(ctx.targetFile || ctx.activeFile) + '</strong>' + sym + tok;
   }
 
+  function setSendingState(active, reqId) {
+    isSending = active;
+    activeRequestId = active ? (reqId || activeRequestId) : null;
+    sendBtn.disabled = active;
+    sendBtn.style.display = active ? 'none' : 'inline-block';
+    stopBtn.style.display = active ? 'inline-block' : 'none';
+  }
+
   function sendPrompt() {
     if (isSending) return;
     const text = promptInput.value.trim();
@@ -1616,8 +1682,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     thread.appendChild(pendingEl);
     thread.scrollTop = thread.scrollHeight;
 
-    isSending = true;
-    sendBtn.disabled = true;
+    setSendingState(true, requestId);
     promptInput.value = '';
     promptInput.style.height = '36px';
 
@@ -1634,6 +1699,12 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       forceRefresh: useFresh,
     });
   }
+
+  stopBtn.addEventListener('click', () => {
+    if (!isSending || !activeRequestId) return;
+    stopBtn.disabled = true;
+    vscode.postMessage({ type: 'cancelPrompt', requestId: activeRequestId });
+  });
 
   freshToggleBtn.addEventListener('click', () => {
     forceRefreshNext = !forceRefreshNext;
@@ -1827,6 +1898,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     const openBtn = e.target.closest('[data-open-file]');
     if (openBtn) {
       vscode.postMessage({ type: 'openFile', filePath: openBtn.dataset.openFile });
+      return;
+    }
+    const openUrlBtn = e.target.closest('[data-open-url]');
+    if (openUrlBtn) {
+      vscode.postMessage({ type: 'openExternalUrl', url: openUrlBtn.dataset.openUrl });
       return;
     }
     const diffBtn = e.target.closest('[data-diff-action]');
@@ -2103,8 +2179,8 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     }
 
     if (msg.type === 'taskFailed') {
-      isSending = false;
-      sendBtn.disabled = false;
+      stopBtn.disabled = false;
+      setSendingState(false);
       const card = document.getElementById(msg.requestId);
       if (card) {
         card.innerHTML = '<div class="telemetry-row"><span class="badge err">Error</span></div><div class="md-body">' + esc(msg.error) + '</div>';
@@ -2112,9 +2188,19 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       return;
     }
 
+    if (msg.type === 'taskCancelled') {
+      stopBtn.disabled = false;
+      setSendingState(false);
+      const card = document.getElementById(msg.requestId);
+      if (card) {
+        card.innerHTML = '<div class="telemetry-row"><span class="badge">Stopped</span></div><div class="md-body"><p>Response generation stopped by user.</p></div>';
+      }
+      return;
+    }
+
     if (msg.type === 'taskCompleted') {
-      isSending = false;
-      sendBtn.disabled = false;
+      stopBtn.disabled = false;
+      setSendingState(false);
       const r = msg.result;
       const card = document.getElementById(msg.requestId);
       if (!card) return;
@@ -2177,6 +2263,8 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
 
       if (r.terminalProposals && r.terminalProposals.length) {
         bodyHtml += r.terminalProposals.map(renderTerminalCardHtml).join('');
+      } else if (r.detectedUrls && r.detectedUrls.length) {
+        bodyHtml += renderUrlChipsHtml(r.detectedUrls);
       }
 
       card.innerHTML = telemetryHtml + bodyHtml;
@@ -2204,7 +2292,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         const st = box.querySelector('.term-status');
         const btns = box.querySelector('.term-btns');
         if (msg.status === 'accepted') {
-          if (st) { st.textContent = 'Running in terminal...'; st.style.color = 'var(--info)'; }
+          if (st) { st.textContent = 'Sent to VS Code Terminal'; st.style.color = 'var(--ok)'; }
           if (btns) btns.style.display = 'none';
         } else {
           if (st) { st.textContent = 'Declined (not executed)'; st.style.color = 'var(--muted)'; }

@@ -948,3 +948,14 @@ def get_job_status(job_id: str):
     if job_id in PENDING_JOBS:
         return {"status": "queued", "job_id": job_id}
     return {"status": "not_found", "job_id": job_id}
+
+
+@app.post("/dispatch/cancel/{job_id}", operation_id="cancel_dispatch_job")
+def cancel_dispatch_job(job_id: str):
+    existed_pending = PENDING_JOBS.pop(job_id, None) is not None
+    existing_done = COMPLETED_JOBS.get(job_id)
+    if existing_done:
+        COMPLETED_JOBS[job_id] = {**existing_done, "status": "cancelled"}
+    elif existed_pending:
+        COMPLETED_JOBS[job_id] = {"job_id": job_id, "status": "cancelled"}
+    return {"status": "cancelled", "job_id": job_id, "was_pending": existed_pending}

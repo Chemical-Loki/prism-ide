@@ -379,6 +379,26 @@ def test_bridge_new_chat_signal_pops_once(isolated_client):
     assert poll2["new_chat"] is False
 
 
+def test_dispatch_cancel_marks_job_cancelled(isolated_client):
+    enq = isolated_client.post(
+        "/dispatch/enqueue",
+        json={
+            "prompt": "test cancel",
+            "sliced_code": "",
+            "assembled_prompt": "test cancel",
+            "provider": "gemini_web",
+            "task_type": "general",
+        },
+    ).json()
+    job_id = enq["job_id"]
+    cancel_res = isolated_client.post(f"/dispatch/cancel/{job_id}").json()
+    assert cancel_res["status"] == "cancelled"
+    assert cancel_res["was_pending"] is True
+
+    st = isolated_client.get(f"/dispatch/status/{job_id}").json()
+    assert st["status"] == "cancelled"
+
+
 def test_dynamic_model_selection_complexity_and_safety(monkeypatch):
     monkeypatch.setattr(
         main,

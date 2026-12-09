@@ -1,6 +1,5 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { spawn } from 'child_process';
 
 export interface ScaffoldFile {
   path: string;
@@ -20,6 +19,7 @@ export interface PendingTerminalCommand {
   command: string;
   cwd: string;
   status: 'pending' | 'accepted' | 'declined';
+  urls?: string[];
 }
 
 export interface TerminalExecutionResult {
@@ -30,157 +30,135 @@ export interface TerminalExecutionResult {
   stderr: string;
   exitCode: number;
   combinedOutput: string;
+  urls: string[];
   timestamp: number;
 }
 
 const pendingTerminalCommands = new Map<string, PendingTerminalCommand>();
 let lastTerminalExecution: TerminalExecutionResult | null = null;
+let activePrismTerminal: vscode.Terminal | null = null;
+let activeRunningMeta: {
+  cmdId: string;
+  command: string;
+  cwd: string;
+  onComplete?: (result: TerminalExecutionResult) => void;
+} | null = null;
+let shellListenerRegistered = false;
 
-class PrismTerminalPty implements vscode.Pseudoterminal {
-  private readonly writeEmitter = new vscode.EventEmitter<string>();
-  public readonly onDidWrite = this.writeEmitter.event;
-  private readonly closeEmitter = new vscode.EventEmitter<number | void>();
-  public readonly onDidClose = this.closeEmitter.event;
-  private isOpen = false;
-  private buffered: string[] = [];
-
-  public open(): void {
-    this.isOpen = true;
-    for (const chunk of this.buffered) {
-      this.writeEmitter.fire(chunk);
+export function extractLocalhostUrls(text: string): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const addUrl = (raw: string) => {
+    const cleaned = raw.replace(/[),.;'`"]+$/, '');
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      found.push(cleaned);
     }
-    this.buffered = [];
-    this.writeLine('\x1b[36m[PrismIDE Terminal Ready]\x1b[0m');
+  };
+
+  const explicitMatches = text.matchAll(
+    /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?(?:\/[^\s<>"'`)]*)?/gi
+  );
+  for (const m of explicitMatches) {
+    const normalized = m[0].replace('0.0.0.0', 'localhost').replace('[::1]', 'localhost');
+    addUrl(normalized);
   }
 
-  public close(): void {
-    this.isOpen = false;
-    activePrismPty = null;
-    activePrismTerminal = null;
+  // Infer URLs from common local dev server commands
+  const httpServerMatch = text.match(/\bpython3?\s+-m\s+http\.server(?:\s+(\d{2,5}))?/i);
+  if (httpServerMatch) {
+    const port = httpServerMatch[1] || '8000';
+    addUrl(`http://localhost:${port}`);
+  }
+  const uvicornMatch = text.match(/\buvicorn\b[^\n]*(?:--port|-p)\s+(\d{2,5})/i);
+  if (uvicornMatch) {
+    addUrl(`http://127.0.0.1:${uvicornMatch[1]}`);
+  } else if (/\buvicorn\b/i.test(text) && !seen.size) {
+    addUrl('http://127.0.0.1:8000');
+  }
+  if (/\bvite\b|\bnpm\s+run\s+dev\b/i.test(text)) {
+    const portM = text.match(/--port\s+(\d{2,5})/i);
+    addUrl(`http://localhost:${portM ? portM[1] : '5173'}`);
+  }
+  if (/\bflask\s+run\b/i.test(text)) {
+    const portM = text.match(/(?:--port|-p)\s+(\d{2,5})/i);
+    addUrl(`http://127.0.0.1:${portM ? portM[1] : '5000'}`);
   }
 
-  public handleInput(_data: string): void {
-    // Output-streaming terminal for PrismIDE-approved commands
-  }
-
-  public writeRaw(text: string): void {
-    const normalized = text.replace(/\r?\n/g, '\r\n');
-    if (!this.isOpen) {
-      this.buffered.push(normalized);
-      return;
-    }
-    this.writeEmitter.fire(normalized);
-  }
-
-  public writeLine(line: string): void {
-    this.writeRaw(`${line}\n`);
-  }
+  return found;
 }
 
-let activePrismPty: PrismTerminalPty | null = null;
-let activePrismTerminal: vscode.Terminal | null = null;
-
-function getOrCreatePrismPty(label: string): { terminal: vscode.Terminal; pty: PrismTerminalPty } {
-  if (activePrismTerminal && activePrismPty && vscode.window.terminals.includes(activePrismTerminal)) {
-    return { terminal: activePrismTerminal, pty: activePrismPty };
+function ensureShellIntegrationListener(): void {
+  if (shellListenerRegistered) {
+    return;
   }
-  const pty = new PrismTerminalPty();
-  const terminal = vscode.window.createTerminal({
-    name: label.trim() || 'PrismIDE Terminal',
-    pty,
+  const onDidEnd = (vscode.window as any).onDidEndTerminalShellExecution;
+  if (typeof onDidEnd !== 'function') {
+    return;
+  }
+  shellListenerRegistered = true;
+  onDidEnd(async (event: any) => {
+    if (!activePrismTerminal || event.terminal !== activePrismTerminal) {
+      return;
+    }
+    const meta = activeRunningMeta;
+    const exitCode = typeof event.exitCode === 'number' ? event.exitCode : 0;
+    let output = '';
+    try {
+      if (event.execution && typeof event.execution.read === 'function') {
+        for await (const chunk of event.execution.read()) {
+          output += String(chunk);
+          if (output.length > 12000) break;
+        }
+      }
+    } catch {
+      // ignore shell read failures
+    }
+    const cleanOut = output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
+    const cmdText = meta?.command || String(event.execution?.commandLine?.value || '');
+    const urls = extractLocalhostUrls(`${cmdText}\n${cleanOut}`);
+    const result: TerminalExecutionResult = {
+      cmdId: meta?.cmdId || `shell-${Date.now()}`,
+      command: cmdText,
+      cwd: meta?.cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd(),
+      stdout: exitCode === 0 ? cleanOut : '',
+      stderr: exitCode !== 0 ? cleanOut : '',
+      exitCode,
+      combinedOutput: cleanOut || `(exited with code ${exitCode})`,
+      urls,
+      timestamp: Date.now(),
+    };
+    lastTerminalExecution = result;
+    if (meta?.onComplete) {
+      activeRunningMeta = null;
+      meta.onComplete(result);
+    }
   });
-  activePrismPty = pty;
-  activePrismTerminal = terminal;
-  return { terminal, pty };
+}
+
+function getOrCreateOriginalTerminal(label: string, cwd: string): vscode.Terminal {
+  ensureShellIntegrationListener();
+  const targetName = label.trim() || 'PrismIDE';
+  const existing = vscode.window.terminals.find((t) => t.name === targetName);
+  if (existing) {
+    activePrismTerminal = existing;
+    return existing;
+  }
+  const created = vscode.window.createTerminal({
+    name: targetName,
+    cwd: cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+  });
+  activePrismTerminal = created;
+  return created;
 }
 
 export function getLastTerminalExecution(): TerminalExecutionResult | null {
   return lastTerminalExecution;
 }
 
-function executeInCapturedTerminal(
-  entry: PendingTerminalCommand,
-  onComplete: (result: TerminalExecutionResult) => void
-): void {
-  const { terminal, pty } = getOrCreatePrismPty(entry.label);
-  terminal.show(true);
-  pty.writeLine(`\n\x1b[33m$ ${entry.command}\x1b[0m`);
-
-  const child = spawn(entry.command, {
-    cwd: entry.cwd,
-    shell: true,
-    env: process.env,
-  });
-
-  let stdout = '';
-  let stderr = '';
-  const maxCapture = 12000;
-
-  const timer = setTimeout(() => {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // ignore
-    }
-    pty.writeLine('\x1b[31m[PrismIDE] Command timed out after 30s and was terminated.\x1b[0m');
-  }, 30_000);
-
-  child.stdout?.on('data', (chunk: Buffer) => {
-    const s = chunk.toString('utf8');
-    if (stdout.length < maxCapture) stdout += s;
-    pty.writeRaw(s);
-  });
-
-  child.stderr?.on('data', (chunk: Buffer) => {
-    const s = chunk.toString('utf8');
-    if (stderr.length < maxCapture) stderr += s;
-    pty.writeRaw(`\x1b[31m${s}\x1b[0m`);
-  });
-
-  const finalize = (code: number) => {
-    clearTimeout(timer);
-    const combined = [
-      stdout.trim() ? `STDOUT:\n${stdout.trim()}` : '',
-      stderr.trim() ? `STDERR:\n${stderr.trim()}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n\n')
-      .slice(-8000);
-
-    const statusLine =
-      code === 0
-        ? `\x1b[32m[Exited with code ${code}]\x1b[0m`
-        : `\x1b[31m[Exited with code ${code}]\x1b[0m`;
-    pty.writeLine(statusLine);
-
-    const result: TerminalExecutionResult = {
-      cmdId: entry.id,
-      command: entry.command,
-      cwd: entry.cwd,
-      stdout: stdout.trim(),
-      stderr: stderr.trim(),
-      exitCode: code,
-      combinedOutput: combined || `(no output, exit code ${code})`,
-      timestamp: Date.now(),
-    };
-    lastTerminalExecution = result;
-    onComplete(result);
-  };
-
-  child.on('error', (err) => {
-    stderr += `\n${err.message}`;
-    pty.writeLine(`\x1b[31m${err.message}\x1b[0m`);
-    finalize(1);
-  });
-
-  child.on('close', (code) => {
-    finalize(typeof code === 'number' ? code : 1);
-  });
-}
-
 export function stageTerminalCommand(
   command: string,
-  label = 'PrismIDE Terminal'
+  label = 'PrismIDE'
 ): PendingTerminalCommand | null {
   const cleaned = command.trim();
   if (!cleaned) {
@@ -194,6 +172,7 @@ export function stageTerminalCommand(
     command: cleaned,
     cwd,
     status: 'pending',
+    urls: extractLocalhostUrls(cleaned),
   };
   pendingTerminalCommands.set(id, entry);
   return entry;
@@ -208,9 +187,15 @@ export function acceptTerminalCommand(
     return null;
   }
   entry.status = 'accepted';
-  executeInCapturedTerminal(entry, (res) => {
-    onComplete?.(res);
-  });
+  const terminal = getOrCreateOriginalTerminal(entry.label, entry.cwd);
+  activeRunningMeta = {
+    cmdId: entry.id,
+    command: entry.command,
+    cwd: entry.cwd,
+    onComplete,
+  };
+  terminal.show(true);
+  terminal.sendText(entry.command, true);
   return entry;
 }
 

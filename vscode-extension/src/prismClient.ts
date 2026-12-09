@@ -42,6 +42,8 @@ export interface PrismRunOptions {
   ollamaModel?: string;
   apiKey?: string;
   onPhase?: (label: string) => void;
+  signal?: AbortSignal;
+  onJobQueued?: (jobId: string) => void;
 }
 
 export interface PrismRunResult {
@@ -419,6 +421,17 @@ export async function triggerBridgeNewChat(backendUrl: string): Promise<boolean>
   }
 }
 
+export async function cancelBackendJob(backendUrl: string, jobId: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${backendUrl}/dispatch/cancel/${encodeURIComponent(jobId)}`, {
+      method: 'POST',
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function fetchModelsOverview(backendUrl: string, quant = 'q4_K_M'): Promise<any | null> {
   try {
     const res = await fetch(`${backendUrl}/models/overview?quant=${encodeURIComponent(quant)}`);
@@ -606,15 +619,28 @@ export async function previewActiveContext(useFullFile: boolean): Promise<Contex
   };
 }
 
-async function pollJobUntilComplete(backendUrl: string, jobId: string): Promise<any> {
+async function pollJobUntilComplete(
+  backendUrl: string,
+  jobId: string,
+  signal?: AbortSignal
+): Promise<any> {
   const deadline = Date.now() + 125_000;
   while (Date.now() < deadline) {
+    if (signal?.aborted) {
+      throw new DOMException('Cancelled by user', 'AbortError');
+    }
     await new Promise((r) => setTimeout(r, 500));
-    const res = await fetch(`${backendUrl}/dispatch/status/${jobId}`);
+    if (signal?.aborted) {
+      throw new DOMException('Cancelled by user', 'AbortError');
+    }
+    const res = await fetch(`${backendUrl}/dispatch/status/${jobId}`, { signal });
     if (!res.ok) continue;
     const data: any = await res.json();
     if (data.status === 'completed') {
       return data;
+    }
+    if (data.status === 'cancelled') {
+      throw new DOMException('Cancelled by user', 'AbortError');
     }
     if (data.status === 'failed') {
       throw new Error(data.error || 'Gemini browser bridge failed to execute prompt.');
@@ -685,6 +711,7 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
 
   const queryRes = await fetch(`${backendUrl}/query`, {
     method: 'POST',
+    signal: opts.signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       code,
@@ -779,6 +806,7 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
 
   const enqueueRes = await fetch(`${backendUrl}/dispatch/enqueue`, {
     method: 'POST',
+    signal: opts.signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       prompt: opts.prompt,
@@ -800,10 +828,13 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
   }
 
   const enqueueData: any = await enqueueRes.json();
+  if (enqueueData.job_id && enqueueData.status === 'queued') {
+    opts.onJobQueued?.(String(enqueueData.job_id));
+  }
   const jobResult =
     enqueueData.status === 'completed'
       ? enqueueData
-      : await pollJobUntilComplete(backendUrl, enqueueData.job_id);
+      : await pollJobUntilComplete(backendUrl, enqueueData.job_id, opts.signal);
 
   const elapsed = Date.now() - t0;
   const creditedTokens = Number(jobResult.tokens_saved ?? slice.tokens_saved ?? 0);
