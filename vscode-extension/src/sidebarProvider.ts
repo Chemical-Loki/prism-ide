@@ -644,6 +644,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
           status: resolved ? 'accepted' : 'declined',
           command: resolved?.command || '',
           urls: resolved?.urls || [],
+          isServer: Boolean(resolved?.isServer),
         });
         break;
       }
@@ -1581,6 +1582,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   let useFullFile = false;
   let forceRefreshNext = false;
   let isSending = false;
+  let isTerminalRunning = false;
   let activeRequestId = null;
   const saveableCodes = {};
 
@@ -1731,16 +1733,27 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     contextLabel.innerHTML = '<strong>' + esc(ctx.targetFile || ctx.activeFile) + '</strong>' + sym + tok;
   }
 
+  function syncComposerLock() {
+    const locked = isSending || isTerminalRunning;
+    sendBtn.disabled = locked;
+    promptInput.disabled = locked;
+    promptInput.placeholder = isSending
+      ? 'Generating response...'
+      : isTerminalRunning
+      ? 'Waiting for terminal command to finish...'
+      : 'Ask PrismIDE to fix, refactor, explain, test, or scaffold...';
+    sendBtn.style.display = isSending ? 'none' : 'inline-block';
+    stopBtn.style.display = isSending ? 'inline-block' : 'none';
+  }
+
   function setSendingState(active, reqId) {
     isSending = active;
     activeRequestId = active ? (reqId || activeRequestId) : null;
-    sendBtn.disabled = active;
-    sendBtn.style.display = active ? 'none' : 'inline-block';
-    stopBtn.style.display = active ? 'inline-block' : 'none';
+    syncComposerLock();
   }
 
   function sendPrompt() {
-    if (isSending) return;
+    if (isSending || isTerminalRunning) return;
     const text = promptInput.value.trim();
     if (!text) return;
 
@@ -1964,6 +1977,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   thread.addEventListener('click', (e) => {
     const starter = e.target.closest('.starter-btn');
     if (starter) {
+      if (isSending || isTerminalRunning) return;
       setMode(starter.dataset.mode || 'auto');
       promptInput.value = starter.dataset.prompt || '';
       sendPrompt();
@@ -2407,7 +2421,15 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         const st = box.querySelector('.term-status');
         const btns = box.querySelector('.term-btns');
         if (msg.status === 'accepted') {
-          if (st) { st.textContent = 'Sent to VS Code Terminal'; st.style.color = 'var(--ok)'; }
+          if (msg.isServer) {
+            isTerminalRunning = false;
+            syncComposerLock();
+            if (st) { st.textContent = 'Server running in new terminal'; st.style.color = 'var(--ok)'; }
+          } else {
+            isTerminalRunning = true;
+            syncComposerLock();
+            if (st) { st.textContent = 'Running in new terminal...'; st.style.color = 'var(--info)'; }
+          }
           if (btns) btns.style.display = 'none';
         } else {
           if (st) { st.textContent = 'Declined (not executed)'; st.style.color = 'var(--muted)'; }
@@ -2418,6 +2440,8 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     }
 
     if (msg.type === 'terminalCommandOutput') {
+      isTerminalRunning = false;
+      syncComposerLock();
       const box = document.getElementById('term-card-' + msg.cmdId);
       if (box) {
         const st = box.querySelector('.term-status');
@@ -2436,6 +2460,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
 
     if (msg.type === 'autoFixStarted') {
       if (emptyState) emptyState.style.display = 'none';
+      setSendingState(true, msg.requestId);
       const pendingEl = document.createElement('div');
       pendingEl.className = 'msg-assistant';
       pendingEl.id = msg.requestId;

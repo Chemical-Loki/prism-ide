@@ -20,6 +20,7 @@ export interface PendingTerminalCommand {
   cwd: string;
   status: 'pending' | 'accepted' | 'declined';
   urls?: string[];
+  isServer?: boolean;
 }
 
 export interface TerminalExecutionResult {
@@ -36,14 +37,29 @@ export interface TerminalExecutionResult {
 
 const pendingTerminalCommands = new Map<string, PendingTerminalCommand>();
 let lastTerminalExecution: TerminalExecutionResult | null = null;
-let activePrismTerminal: vscode.Terminal | null = null;
-let activeRunningMeta: {
-  cmdId: string;
-  command: string;
-  cwd: string;
-  onComplete?: (result: TerminalExecutionResult) => void;
-} | null = null;
+const activeTerminalRuns = new Map<
+  vscode.Terminal,
+  {
+    cmdId: string;
+    command: string;
+    cwd: string;
+    isServer: boolean;
+    onComplete?: (result: TerminalExecutionResult) => void;
+  }
+>();
 let shellListenerRegistered = false;
+let terminalCounter = 0;
+
+export function isBackgroundServerCommand(command: string): boolean {
+  const c = command.trim().toLowerCase();
+  return (
+    /\b(http\.server|uvicorn|gunicorn|vite|next\s+dev|flask\s+run|manage\.py\s+runserver|nodemon|live-server|streamlit\s+run|gradio|hugo\s+server|jekyll\s+serve)\b/.test(
+      c
+    ) ||
+    /\b(npm|yarn|pnpm)\s+(run\s+)?(dev|start|preview|serve)\b/.test(c) ||
+    /&\s*$/.test(c)
+  );
+}
 
 export function extractLocalhostUrls(text: string): string[] {
   const found: string[] = [];
@@ -92,16 +108,40 @@ function ensureShellIntegrationListener(): void {
   if (shellListenerRegistered) {
     return;
   }
+  shellListenerRegistered = true;
+
+  vscode.window.onDidCloseTerminal((closedTerminal) => {
+    const meta = activeTerminalRuns.get(closedTerminal);
+    if (!meta) {
+      return;
+    }
+    activeTerminalRuns.delete(closedTerminal);
+    if (!meta.isServer && meta.onComplete) {
+      const result: TerminalExecutionResult = {
+        cmdId: meta.cmdId,
+        command: meta.command,
+        cwd: meta.cwd,
+        stdout: '',
+        stderr: '',
+        exitCode: 0,
+        combinedOutput: '(terminal closed)',
+        urls: extractLocalhostUrls(meta.command),
+        timestamp: Date.now(),
+      };
+      meta.onComplete(result);
+    }
+  });
+
   const onDidEnd = (vscode.window as any).onDidEndTerminalShellExecution;
   if (typeof onDidEnd !== 'function') {
     return;
   }
-  shellListenerRegistered = true;
   onDidEnd(async (event: any) => {
-    if (!activePrismTerminal || event.terminal !== activePrismTerminal) {
+    const meta = activeTerminalRuns.get(event.terminal);
+    if (!meta) {
       return;
     }
-    const meta = activeRunningMeta;
+    activeTerminalRuns.delete(event.terminal);
     const exitCode = typeof event.exitCode === 'number' ? event.exitCode : 0;
     let output = '';
     try {
@@ -115,12 +155,12 @@ function ensureShellIntegrationListener(): void {
       // ignore shell read failures
     }
     const cleanOut = output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
-    const cmdText = meta?.command || String(event.execution?.commandLine?.value || '');
+    const cmdText = meta.command || String(event.execution?.commandLine?.value || '');
     const urls = extractLocalhostUrls(`${cmdText}\n${cleanOut}`);
     const result: TerminalExecutionResult = {
-      cmdId: meta?.cmdId || `shell-${Date.now()}`,
+      cmdId: meta.cmdId,
       command: cmdText,
-      cwd: meta?.cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd(),
+      cwd: meta.cwd,
       stdout: exitCode === 0 ? cleanOut : '',
       stderr: exitCode !== 0 ? cleanOut : '',
       exitCode,
@@ -129,27 +169,19 @@ function ensureShellIntegrationListener(): void {
       timestamp: Date.now(),
     };
     lastTerminalExecution = result;
-    if (meta?.onComplete) {
-      activeRunningMeta = null;
-      meta.onComplete(result);
-    }
+    meta.onComplete?.(result);
   });
 }
 
-function getOrCreateOriginalTerminal(label: string, cwd: string): vscode.Terminal {
+function createFreshTerminal(label: string, cwd: string): vscode.Terminal {
   ensureShellIntegrationListener();
-  const targetName = label.trim() || 'PrismIDE';
-  const existing = vscode.window.terminals.find((t) => t.name === targetName);
-  if (existing) {
-    activePrismTerminal = existing;
-    return existing;
-  }
-  const created = vscode.window.createTerminal({
-    name: targetName,
+  terminalCounter += 1;
+  const baseName = label.trim() || 'PrismIDE';
+  const name = terminalCounter === 1 ? baseName : `${baseName} #${terminalCounter}`;
+  return vscode.window.createTerminal({
+    name,
     cwd: cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
   });
-  activePrismTerminal = created;
-  return created;
 }
 
 export function getLastTerminalExecution(): TerminalExecutionResult | null {
@@ -173,6 +205,7 @@ export function stageTerminalCommand(
     cwd,
     status: 'pending',
     urls: extractLocalhostUrls(cleaned),
+    isServer: isBackgroundServerCommand(cleaned),
   };
   pendingTerminalCommands.set(id, entry);
   return entry;
@@ -187,15 +220,39 @@ export function acceptTerminalCommand(
     return null;
   }
   entry.status = 'accepted';
-  const terminal = getOrCreateOriginalTerminal(entry.label, entry.cwd);
-  activeRunningMeta = {
+  const isServer = Boolean(entry.isServer);
+  const terminal = createFreshTerminal(entry.label, entry.cwd);
+  activeTerminalRuns.set(terminal, {
     cmdId: entry.id,
     command: entry.command,
     cwd: entry.cwd,
+    isServer,
     onComplete,
-  };
+  });
   terminal.show(true);
   terminal.sendText(entry.command, true);
+
+  // If foreground command runs in a shell without VS Code Shell Integration, avoid permanent UI lock
+  if (!isServer) {
+    setTimeout(() => {
+      const stillPending = activeTerminalRuns.get(terminal);
+      const hasShellInt = Boolean((terminal as any).shellIntegration);
+      if (stillPending && !hasShellInt) {
+        activeTerminalRuns.delete(terminal);
+        stillPending.onComplete?.({
+          cmdId: entry.id,
+          command: entry.command,
+          cwd: entry.cwd,
+          stdout: '',
+          stderr: '',
+          exitCode: 0,
+          combinedOutput: '(running in new terminal; shell integration not attached)',
+          urls: entry.urls || [],
+          timestamp: Date.now(),
+        });
+      }
+    }, 4500);
+  }
   return entry;
 }
 
