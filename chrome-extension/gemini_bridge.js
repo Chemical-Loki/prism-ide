@@ -2,6 +2,7 @@ const BACKEND_URL = "http://127.0.0.1:8000";
 let isBusy = false;
 let backendOfflineLogged = false;
 let modelsReported = false;
+let pollTimerId = null;
 
 console.log("[PrismIDE] Gemini DOM bridge active (MV3 worker fetch + resilient model router).");
 
@@ -403,7 +404,13 @@ async function pollLoop() {
     console.log(`[PrismIDE] Completed and cached job ${job.job_id}.`);
   } catch (err) {
     const msg = err ? String(err.message || err) : "";
-    if (/failed to fetch|err_connection_refused|networkerror/i.test(msg)) {
+    if (/extension context invalidated/i.test(msg)) {
+      if (pollTimerId !== null) {
+        clearInterval(pollTimerId);
+        pollTimerId = null;
+      }
+      console.warn("[PrismIDE] Extension reloaded — refresh this Gemini tab once to reconnect.");
+    } else if (/failed to fetch|err_connection_refused|networkerror/i.test(msg)) {
       modelsReported = false;
       if (!backendOfflineLogged) {
         backendOfflineLogged = true;
@@ -435,4 +442,4 @@ async function pollLoop() {
 
 setTimeout(() => void discoverAndReportModels(), 2000);
 setTimeout(() => { if (!modelsReported) void discoverAndReportModels(); }, 5500);
-setInterval(pollLoop, 600);
+pollTimerId = setInterval(pollLoop, 600);

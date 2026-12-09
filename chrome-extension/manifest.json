@@ -7,6 +7,9 @@
     "http://127.0.0.1:8000/*",
     "https://gemini.google.com/*"
   ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "content_scripts": [
     {
       "matches": [
