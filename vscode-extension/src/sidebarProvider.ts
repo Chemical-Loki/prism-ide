@@ -518,8 +518,41 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       }
       case 'acceptTerminalCommand': {
         const cmdId = String(msg.cmdId || '');
+        const meta = this.proposalCacheMeta.get(cmdId);
         this.proposalCacheMeta.delete(cmdId);
-        const resolved = acceptTerminalCommand(cmdId);
+        const resolved = acceptTerminalCommand(cmdId, (termRes) => {
+          this.post({
+            type: 'terminalCommandOutput',
+            cmdId,
+            command: termRes.command,
+            exitCode: termRes.exitCode,
+            output: termRes.combinedOutput,
+          });
+          if (termRes.exitCode !== 0) {
+            if (meta) {
+              void invalidateBackendCacheEntry(
+                backendUrl,
+                meta.prompt,
+                meta.slicedCode,
+                meta.taskType
+              );
+            }
+            const autoReqId = `autofix-${Date.now()}`;
+            this.post({
+              type: 'autoFixStarted',
+              requestId: autoReqId,
+              command: termRes.command,
+              exitCode: termRes.exitCode,
+            });
+            void this.executeFromWebview({
+              requestId: autoReqId,
+              prompt: `Terminal command "${termRes.command}" failed with exit code ${termRes.exitCode}. Fix the code error or propose the corrected command.`,
+              taskType: 'fix_error',
+              traceback: `Command: ${termRes.command}\nExit Code: ${termRes.exitCode}\n${termRes.combinedOutput}`,
+              forceRefresh: true,
+            });
+          }
+        });
         this.post({
           type: 'terminalCommandResolved',
           cmdId,
@@ -2138,13 +2171,44 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         const st = box.querySelector('.term-status');
         const btns = box.querySelector('.term-btns');
         if (msg.status === 'accepted') {
-          if (st) { st.textContent = 'Accepted & ran in terminal'; st.style.color = 'var(--ok)'; }
+          if (st) { st.textContent = 'Running in terminal...'; st.style.color = 'var(--info)'; }
           if (btns) btns.style.display = 'none';
         } else {
           if (st) { st.textContent = 'Declined (not executed)'; st.style.color = 'var(--muted)'; }
           if (btns) btns.style.display = 'none';
         }
       }
+      return;
+    }
+
+    if (msg.type === 'terminalCommandOutput') {
+      const box = document.getElementById('term-card-' + msg.cmdId);
+      if (box) {
+        const st = box.querySelector('.term-status');
+        if (st) {
+          st.textContent = msg.exitCode === 0 ? 'Exited 0 (OK)' : 'Failed (exit ' + msg.exitCode + ')';
+          st.style.color = msg.exitCode === 0 ? 'var(--ok)' : 'var(--err)';
+        }
+        const pre = document.createElement('pre');
+        pre.style.cssText = 'margin:6px 0 0;padding:6px 8px;border-radius:4px;font-size:10.5px;max-height:150px;overflow:auto;border:1px solid var(--border);';
+        pre.textContent = msg.output || '(no output)';
+        box.appendChild(pre);
+        thread.scrollTop = thread.scrollHeight;
+      }
+      return;
+    }
+
+    if (msg.type === 'autoFixStarted') {
+      if (emptyState) emptyState.style.display = 'none';
+      const pendingEl = document.createElement('div');
+      pendingEl.className = 'msg-assistant';
+      pendingEl.id = msg.requestId;
+      pendingEl.innerHTML =
+        '<div class="telemetry-row"><span class="spinner"></span><span class="phase-text" style="color:var(--warn);">Diagnosing terminal failure (exit ' +
+        esc(msg.exitCode) +
+        ')...</span></div>';
+      thread.appendChild(pendingEl);
+      thread.scrollTop = thread.scrollHeight;
       return;
     }
 

@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { ScaffoldManifest } from './scaffoldMaterializer';
+import { getLastTerminalExecution, ScaffoldManifest } from './scaffoldMaterializer';
 
 export interface BackendStats {
   total_entries: number;
@@ -644,9 +644,23 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
       ? editor.selection.end.line + 1
       : undefined;
 
-  const combinedTraceback = [errCtx.stderrTraceback, opts.stderrTraceback]
+  const lastTerm = getLastTerminalExecution();
+  const mentionsTerminalOrFailure =
+    /\b(terminal|output|result|error|failed|did\s*n[o']?t\s+work|not\s+working|unable\s+to\s+see|traceback)\b/i.test(
+      opts.prompt
+    );
+  const terminalContext =
+    lastTerm && (mentionsTerminalOrFailure || opts.stderrTraceback)
+      ? `[LAST TERMINAL EXECUTION: ${lastTerm.command} | exitCode=${lastTerm.exitCode}]\n${lastTerm.combinedOutput}`
+      : undefined;
+
+  const combinedTraceback = [errCtx.stderrTraceback, opts.stderrTraceback, terminalContext]
     .filter((s): s is string => Boolean(s && s.trim()))
     .join('\n\n') || undefined;
+
+  const effectiveForceRefresh = Boolean(
+    opts.forceRefresh || (lastTerm && mentionsTerminalOrFailure && lastTerm.exitCode !== 0)
+  );
 
   const t0 = Date.now();
   opts.onPhase?.(
@@ -679,7 +693,7 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
       })),
       stderr_traceback: combinedTraceback,
       offline_mode: isOfflineMode(),
-      force_refresh: Boolean(opts.forceRefresh),
+      force_refresh: effectiveForceRefresh,
     }),
   });
 

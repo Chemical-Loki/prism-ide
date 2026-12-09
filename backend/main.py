@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import os
 import re
 import time
@@ -497,10 +498,15 @@ def query_orchestrator(req: QueryRequest):
     lang = _detect_language(target_filename, sliced["mode"])
 
     # 2. Local SQLite + Semantic Vector Cache Check
+    cache_lookup_code = sliced["sliced_code"]
+    if effective_traceback and effective_traceback.strip():
+        tb_sig = hashlib.blake2b(effective_traceback.strip().encode("utf-8"), digest_size=8).hexdigest()
+        cache_lookup_code = f"{cache_lookup_code}\n#TB:{tb_sig}"
+
     if not target_req.force_refresh:
         cached = cache.lookup(
             prompt=target_req.prompt,
-            sliced_code=sliced["sliced_code"],
+            sliced_code=cache_lookup_code,
             task_type=target_req.task_type,
             language=lang,
             similarity_threshold=target_req.similarity_threshold,

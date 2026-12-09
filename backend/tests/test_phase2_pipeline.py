@@ -326,6 +326,47 @@ def test_cache_language_alias_normalization_and_invalidation(isolated_client):
     assert after_inv["dispatch_to_ai"] is True
 
 
+def test_traceback_isolates_cache_lookup(isolated_client):
+    code = "def main():\n    print(1)\n"
+    q1 = isolated_client.post(
+        "/query",
+        json={
+            "filename": "main.py",
+            "line": 1,
+            "code": code,
+            "prompt": "run the code",
+            "task_type": "general",
+        },
+    ).json()
+    isolated_client.post(
+        "/cache/store",
+        json={
+            "prompt": "run the code",
+            "sliced_code": q1["slice"]["sliced_code"],
+            "ai_response": "<<<PRISM_CMD>>>\npython main.py\n<<<END_PRISM_CMD>>>",
+            "provider": "ollama_local",
+            "task_type": "general",
+            "language": "python",
+            "tokens_saved": 25,
+        },
+    )
+
+    # With a terminal error traceback attached, /query MUST NOT return the cached failing command
+    q_err = isolated_client.post(
+        "/query",
+        json={
+            "filename": "main.py",
+            "line": 1,
+            "code": code,
+            "prompt": "run the code",
+            "task_type": "general",
+            "stderr_traceback": "sh: python: command not found",
+        },
+    ).json()
+    assert q_err["dispatch_to_ai"] is True
+    assert q_err["cache"]["cache_hit"] is False
+
+
 def test_dynamic_model_selection_complexity_and_safety(monkeypatch):
     monkeypatch.setattr(
         main,
