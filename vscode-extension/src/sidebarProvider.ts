@@ -546,9 +546,9 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
             });
             void this.executeFromWebview({
               requestId: autoReqId,
-              prompt: `Terminal command "${termRes.command}" failed with exit code ${termRes.exitCode}. Fix the code error or propose the corrected command.`,
+              prompt: 'Fix the failing command or code.',
               taskType: 'fix_error',
-              traceback: `Command: ${termRes.command}\nExit Code: ${termRes.exitCode}\n${termRes.combinedOutput}`,
+              traceback: `Command: ${termRes.command} (exit ${termRes.exitCode})\n${termRes.combinedOutput}`,
               forceRefresh: true,
             });
           }

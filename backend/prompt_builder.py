@@ -69,6 +69,15 @@ def build_assembled_prompt(
     """Formats compressed AST slices and optional stack traces into a minimal LLM prompt."""
     normalized_task = task_type if task_type in TASK_DIRECTIVES else "general"
     directive = TASK_DIRECTIVES[normalized_task]
+    if (
+        normalized_task == "fix_error"
+        and stderr_traceback
+        and ("exit " in stderr_traceback.lower() or "command not found" in stderr_traceback.lower())
+    ):
+        directive = (
+            "Diagnose the failing command/code. Return fixed code in a single fenced block "
+            "OR corrected command(s) in <<<PRISM_CMD>>> ... <<<END_PRISM_CMD>>>."
+        )
     target_symbol = sliced_payload.get("target_symbol") or "FILE_SCOPE"
     mode = sliced_payload.get("mode", "unknown")
     sliced_code = sliced_payload.get("sliced_code", "")
@@ -96,13 +105,7 @@ def build_assembled_prompt(
         re.I,
     ):
         sections.append(
-            "[TERMINAL COMMAND FORMAT]\n"
-            "If the user asks to run, execute, test, install, or build code in the terminal, do NOT output or rewrite source files unless edits were requested. "
-            "Output ONLY the exact terminal command(s) inside:\n"
-            "<<<PRISM_CMD>>>\n"
-            "command here\n"
-            "<<<END_PRISM_CMD>>>\n"
-            "Every proposed command will be shown to the user for Accept / Decline approval before running."
+            "[CMD FORMAT] Output runnable command(s) inside <<<PRISM_CMD>>> ... <<<END_PRISM_CMD>>> (skip code rewrites if no edits are needed)."
         )
 
     # Attach cross-file caller/callee context if a stderr traceback was supplied

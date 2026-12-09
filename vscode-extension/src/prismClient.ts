@@ -649,8 +649,11 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
     /\b(terminal|output|result|error|failed|did\s*n[o']?t\s+work|not\s+working|unable\s+to\s+see|traceback)\b/i.test(
       opts.prompt
     );
+  const alreadyHasTerminalTrace = Boolean(
+    opts.stderrTraceback && /(?:Exit Code:|LAST TERMINAL EXECUTION:)/i.test(opts.stderrTraceback)
+  );
   const terminalContext =
-    lastTerm && (mentionsTerminalOrFailure || opts.stderrTraceback)
+    !alreadyHasTerminalTrace && lastTerm && (mentionsTerminalOrFailure || opts.stderrTraceback)
       ? `[LAST TERMINAL EXECUTION: ${lastTerm.command} | exitCode=${lastTerm.exitCode}]\n${lastTerm.combinedOutput}`
       : undefined;
 
