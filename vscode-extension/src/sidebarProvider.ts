@@ -48,6 +48,15 @@ const SECRET_API_KEY = 'prismide.apiKey';
 const STATE_API_PROVIDER = 'prismide.apiProvider';
 const STATE_API_LABEL = 'prismide.apiLabel';
 const STATE_LAST_WORKSPACE = 'prismide.lastWorkspacePath';
+const STATE_CHAT_HISTORY = 'prismide.chatHistoryByFolder';
+
+interface StoredChatEntry {
+  kind: 'user' | 'assistant' | 'error' | 'cancelled';
+  mode?: string;
+  text?: string;
+  result?: Record<string, unknown>;
+  error?: string;
+}
 
 export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.Disposable {
   public static readonly viewType = 'prismide.chatView';
@@ -82,6 +91,48 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     );
   }
 
+  private getWorkspaceHistoryKey(): string {
+    return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '__no_workspace__';
+  }
+
+  private async appendChatHistory(entry: StoredChatEntry): Promise<void> {
+    const key = this.getWorkspaceHistoryKey();
+    const map = {
+      ...(this.extensionContext.globalState.get<Record<string, StoredChatEntry[]>>(STATE_CHAT_HISTORY) || {}),
+    };
+    const list = [...(map[key] || []), entry].slice(-40);
+    map[key] = list;
+
+    const keys = Object.keys(map);
+    if (keys.length > 25) {
+      for (const oldKey of keys.slice(0, keys.length - 25)) {
+        if (oldKey !== key) {
+          delete map[oldKey];
+        }
+      }
+    }
+    await this.extensionContext.globalState.update(STATE_CHAT_HISTORY, map);
+  }
+
+  private async clearCurrentFolderHistory(): Promise<void> {
+    const key = this.getWorkspaceHistoryKey();
+    const map = {
+      ...(this.extensionContext.globalState.get<Record<string, StoredChatEntry[]>>(STATE_CHAT_HISTORY) || {}),
+    };
+    delete map[key];
+    await this.extensionContext.globalState.update(STATE_CHAT_HISTORY, map);
+  }
+
+  private pushCurrentFolderHistory(): void {
+    const key = this.getWorkspaceHistoryKey();
+    const map =
+      this.extensionContext.globalState.get<Record<string, StoredChatEntry[]>>(STATE_CHAT_HISTORY) || {};
+    this.post({
+      type: 'restoreChatHistory',
+      entries: map[key] || [],
+    });
+  }
+
   private async handleWorkspaceChange(forceReset = false): Promise<void> {
     const currentFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
     const lastFolder = this.extensionContext.globalState.get<string>(STATE_LAST_WORKSPACE) || '';
@@ -93,12 +144,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
 
     if (forceReset || switched) {
       this.proposalCacheMeta.clear();
-      this.post({
-        type: 'resetChat',
-        workspaceName: currentFolder ? path.basename(currentFolder) : '',
-      });
       await triggerBridgeNewChat(getBackendUrl());
-      await this.refreshStatusAndContext();
+      if (forceReset) {
+        this.pushCurrentFolderHistory();
+        await this.refreshStatusAndContext();
+      }
     }
   }
 
@@ -267,7 +317,12 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     switch (msg.type) {
       case 'ready': {
         await this.handleWorkspaceChange(false);
+        this.pushCurrentFolderHistory();
         await this.refreshStatusAndContext();
+        break;
+      }
+      case 'clearChatHistory': {
+        await this.clearCurrentFolderHistory();
         break;
       }
       case 'toggleFullFile': {
@@ -660,6 +715,14 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     const controller = new AbortController();
     this.activeRequests.set(requestId, { controller });
 
+    if (!requestId.startsWith('autofix-')) {
+      await this.appendChatHistory({
+        kind: 'user',
+        mode: forcedMode || 'auto',
+        text: promptText,
+      });
+    }
+
     this.statusBar.setWorking('Processing prompt');
     this.post({ type: 'taskStarted', requestId, phase: 'Slicing context...' });
 
@@ -771,34 +834,45 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         }
       }
 
+      const completedPayload = {
+        taskType: result.taskType,
+        aiResponse: result.aiResponse,
+        cacheHit: result.cacheHit,
+        matchType: result.matchType,
+        similarity: result.similarity,
+        latencyMs: Math.round(result.latencyMs),
+        provider: result.provider,
+        targetModel: result.targetModel,
+        targetSymbol: result.targetSymbol,
+        targetFileName: result.targetFilename ? path.basename(result.targetFilename) : null,
+        targetFilePath: result.targetFilename || null,
+        rawTokens: result.rawTokens,
+        slicedTokens: result.slicedTokens,
+        tokensSaved: result.tokensSaved,
+        reductionPct: result.reductionPct,
+        isScaffold: result.isScaffold,
+        scaffoldError: result.scaffoldError,
+        diffProposal: diffProposalData,
+        scaffold: scaffoldData,
+        terminalProposals,
+        detectedUrls: extractLocalhostUrls(
+          [result.aiResponse || '', ...(result.terminalCommands || [])].join('\n')
+        ),
+      };
+
+      await this.appendChatHistory({
+        kind: 'assistant',
+        result: {
+          ...completedPayload,
+          diffProposal: null,
+          terminalProposals: [],
+        },
+      });
+
       this.post({
         type: 'taskCompleted',
         requestId,
-        result: {
-          taskType: result.taskType,
-          aiResponse: result.aiResponse,
-          cacheHit: result.cacheHit,
-          matchType: result.matchType,
-          similarity: result.similarity,
-          latencyMs: Math.round(result.latencyMs),
-          provider: result.provider,
-          targetModel: result.targetModel,
-          targetSymbol: result.targetSymbol,
-          targetFileName: result.targetFilename ? path.basename(result.targetFilename) : null,
-          targetFilePath: result.targetFilename || null,
-          rawTokens: result.rawTokens,
-          slicedTokens: result.slicedTokens,
-          tokensSaved: result.tokensSaved,
-          reductionPct: result.reductionPct,
-          isScaffold: result.isScaffold,
-          scaffoldError: result.scaffoldError,
-          diffProposal: diffProposalData,
-          scaffold: scaffoldData,
-          terminalProposals,
-          detectedUrls: extractLocalhostUrls(
-            [result.aiResponse || '', ...(result.terminalCommands || [])].join('\n')
-          ),
-        },
+        result: completedPayload,
       });
 
       await this.refreshStatusAndContext();
@@ -806,13 +880,16 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       this.activeRequests.delete(requestId);
       this.statusBar.updateIdle();
       if (err?.name === 'AbortError') {
+        await this.appendChatHistory({ kind: 'cancelled' });
         this.post({ type: 'taskCancelled', requestId });
         return;
       }
+      const errMsg = err?.message || String(err);
+      await this.appendChatHistory({ kind: 'error', error: errMsg });
       this.post({
         type: 'taskFailed',
         requestId,
-        error: err?.message || String(err),
+        error: errMsg,
       });
     }
   }
@@ -1879,7 +1956,10 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     }
   }
 
-  clearThreadBtn.addEventListener('click', resetChatThread);
+  clearThreadBtn.addEventListener('click', () => {
+    resetChatThread();
+    vscode.postMessage({ type: 'clearChatHistory' });
+  });
 
   thread.addEventListener('click', (e) => {
     const starter = e.target.closest('.starter-btn');
@@ -1974,6 +2054,38 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
 
     if (msg.type === 'resetChat') {
       resetChatThread();
+      return;
+    }
+
+    if (msg.type === 'restoreChatHistory') {
+      const entries = Array.isArray(msg.entries) ? msg.entries : [];
+      resetChatThread();
+      if (!entries.length) return;
+      if (emptyState) emptyState.style.display = 'none';
+      for (const item of entries) {
+        if (item.kind === 'user') {
+          const userEl = document.createElement('div');
+          userEl.className = 'msg-user';
+          userEl.innerHTML = '<div class="msg-user-mode">' + esc(item.mode || 'auto') + '</div><div>' + esc(item.text || '') + '</div>';
+          thread.appendChild(userEl);
+        } else if (item.kind === 'assistant' && item.result) {
+          const card = document.createElement('div');
+          card.className = 'msg-assistant';
+          card.innerHTML = renderAssistantResultHtml(item.result, true);
+          thread.appendChild(card);
+        } else if (item.kind === 'cancelled') {
+          const card = document.createElement('div');
+          card.className = 'msg-assistant';
+          card.innerHTML = '<div class="telemetry-row"><span class="badge">Stopped</span></div><div class="md-body"><p>Response generation stopped by user.</p></div>';
+          thread.appendChild(card);
+        } else if (item.kind === 'error') {
+          const card = document.createElement('div');
+          card.className = 'msg-assistant';
+          card.innerHTML = '<div class="telemetry-row"><span class="badge err">Error</span></div><div class="md-body">' + esc(item.error || 'Error') + '</div>';
+          thread.appendChild(card);
+        }
+      }
+      thread.scrollTop = thread.scrollHeight;
       return;
     }
 
@@ -2198,13 +2310,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       return;
     }
 
-    if (msg.type === 'taskCompleted') {
-      stopBtn.disabled = false;
-      setSendingState(false);
-      const r = msg.result;
-      const card = document.getElementById(msg.requestId);
-      if (!card) return;
-
+    function renderAssistantResultHtml(r, isHistorical) {
       let telemetryHtml = '<div class="telemetry-row">';
       if (r.cacheHit) {
         telemetryHtml += '<span class="badge hit">CACHE HIT (' + r.latencyMs + 'ms)</span>';
@@ -2222,13 +2328,14 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       let bodyHtml = '';
       if (r.scaffold) {
         const sc = r.scaffold;
-        const chips = sc.files.map((f) => '<button class="file-chip" data-open-file="' + esc(f) + '">' + esc(f) + '</button>').join('');
+        const chips = (sc.files || []).map((f) => '<button class="file-chip" data-open-file="' + esc(f) + '">' + esc(f) + '</button>').join('');
         const setupCmd = (sc.setupCommands || []).join(' && ');
         bodyHtml =
-          '<div class="md-body"><p>Added <strong>' + esc(sc.projectName) + '</strong> (' + sc.files.length + ' files) to workspace:</p></div>' +
+          '<div class="md-body"><p>Added <strong>' + esc(sc.projectName) + '</strong> (' + (sc.files || []).length + ' files) to workspace:</p></div>' +
           '<div class="file-chips">' + chips + '</div>' +
           (setupCmd ? '<div class="md-body"><p>Setup: <code class="inline">' + esc(setupCmd) + '</code></p></div>' : '') +
           (sc.runCommand ? '<div class="md-body"><p>Run: <code class="inline">' + esc(sc.runCommand) + '</code></p></div>' : '') +
+          (isHistorical ? '' :
           '<div class="action-card" id="scaf-card-' + esc(sc.id) + '">' +
             '<div class="btn-row">' +
               '<button class="btn-primary" data-scaffold-action="approve" data-scaffold-id="' + esc(sc.id) + '">Accept</button>' +
@@ -2238,13 +2345,13 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
               (setupCmd ? '<button class="btn-secondary" data-scaffold-action="run" data-project-name="' + esc(sc.projectName) + '" data-command="' + esc(setupCmd) + '">Run Setup</button>' : '') +
               (sc.runCommand ? '<button class="btn-primary" data-scaffold-action="run" data-project-name="' + esc(sc.projectName) + '" data-command="' + esc(sc.runCommand) + '">Run App</button>' : '') +
             '</div>' +
-          '</div>';
+          '</div>');
       } else {
         bodyHtml = '<div class="md-body">' + renderMarkdown(r.aiResponse) + '</div>';
         if (r.scaffoldError) {
           bodyHtml += '<div class="telemetry-row"><span class="badge err">' + esc(r.scaffoldError) + '</span></div>';
         }
-        if (r.diffProposal) {
+        if (r.diffProposal && !isHistorical) {
           const dp = r.diffProposal;
           bodyHtml +=
             '<div class="action-card" id="diff-card-' + esc(dp.id) + '">' +
@@ -2261,13 +2368,21 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         }
       }
 
-      if (r.terminalProposals && r.terminalProposals.length) {
+      if (r.terminalProposals && r.terminalProposals.length && !isHistorical) {
         bodyHtml += r.terminalProposals.map(renderTerminalCardHtml).join('');
       } else if (r.detectedUrls && r.detectedUrls.length) {
         bodyHtml += renderUrlChipsHtml(r.detectedUrls);
       }
 
-      card.innerHTML = telemetryHtml + bodyHtml;
+      return telemetryHtml + bodyHtml;
+    }
+
+    if (msg.type === 'taskCompleted') {
+      stopBtn.disabled = false;
+      setSendingState(false);
+      const card = document.getElementById(msg.requestId);
+      if (!card) return;
+      card.innerHTML = renderAssistantResultHtml(msg.result, false);
       thread.scrollTop = thread.scrollHeight;
       return;
     }
