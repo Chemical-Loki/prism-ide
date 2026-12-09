@@ -25,7 +25,7 @@ from model_manager import (
     uninstall_ollama,
 )
 from prompt_builder import build_assembled_prompt, build_scaffold_prompt
-from scaffold_parser import extract_multifile_manifest, parse_scaffold_manifest
+from scaffold_parser import extract_multifile_manifest, extract_terminal_commands, parse_scaffold_manifest
 from semantic_cache import SemanticPromptCache
 
 app = FastAPI(title="PrismIDE Local Orchestrator", version="0.5.0")
@@ -301,6 +301,12 @@ class JobResultPayload(BaseModel):
     error: str | None = None
 
 
+class CacheInvalidateRequest(BaseModel):
+    prompt: str
+    sliced_code: str = ""
+    task_type: str = "general"
+
+
 @app.get("/health", operation_id="health_check")
 def health_check():
     return {
@@ -501,9 +507,11 @@ def query_orchestrator(req: QueryRequest):
         )
         if cached:
             effective_saved = int(cached.get("tokens_saved") or 0)
-            if effective_saved == 0 and int(sliced.get("raw_tokens") or 0) > 0:
-                effective_saved = int(sliced["raw_tokens"])
-                cache.record_token_savings("cache_hit", effective_saved)
+            if effective_saved <= 0:
+                response_tokens = count_tokens(str(cached.get("ai_response") or ""))
+                effective_saved = max(int(sliced.get("raw_tokens") or 0), response_tokens)
+                if effective_saved > 0:
+                    cache.record_token_savings("cache_hit", effective_saved)
             cached["effective_tokens_saved"] = effective_saved
             return {
                 "dispatch_to_ai": False,
@@ -514,6 +522,7 @@ def query_orchestrator(req: QueryRequest):
                 "assembly": None,
                 "response": cached["ai_response"],
                 "multi_file_manifest": extract_multifile_manifest(cached["ai_response"]),
+                "terminal_commands": extract_terminal_commands(cached["ai_response"]),
             }
 
     # 3. Cache Miss -> Assemble Diff-Oriented Prompt & Select Provider/Model
@@ -585,6 +594,12 @@ def cache_recent(limit: int = 10):
 @app.delete("/cache/clear", operation_id="cache_clear")
 def cache_clear(include_ledger: bool = False):
     return cache.clear(include_ledger=include_ledger)
+
+
+@app.post("/cache/invalidate", operation_id="cache_invalidate_entry")
+def cache_invalidate(req: CacheInvalidateRequest):
+    removed = cache.invalidate(req.prompt, req.sliced_code, req.task_type)
+    return {"removed": removed}
 
 
 @app.get("/models/overview", operation_id="models_overview")
@@ -663,6 +678,7 @@ def _finalize_sync_dispatch(
     scaffold_manifest = None
     scaffold_error = None
     multi_file_manifest = None
+    terminal_commands = extract_terminal_commands(ai_text)
     effective_saved = max(0, int(req.tokens_saved or 0))
     if req.task_type == "scaffold":
         try:
@@ -687,11 +703,17 @@ def _finalize_sync_dispatch(
         "target_model": target_model,
         "scaffold_manifest": scaffold_manifest,
         "multi_file_manifest": multi_file_manifest,
+        "terminal_commands": terminal_commands,
         "scaffold_error": scaffold_error,
         "tokens_saved": effective_saved,
         "completed_at": time.time(),
     }
     if req.task_type != "scaffold":
+        response_tokens = count_tokens(ai_text)
+        cache_entry_tokens = max(
+            effective_saved,
+            max(0, int(req.sliced_tokens or 0)) + response_tokens,
+        )
         cache.store(
             prompt=req.prompt,
             sliced_code=req.sliced_code,
@@ -700,7 +722,7 @@ def _finalize_sync_dispatch(
             task_type=req.task_type,
             language=req.language,
             target_symbol=req.target_symbol,
-            tokens_saved=effective_saved,
+            tokens_saved=cache_entry_tokens,
         )
     return {
         "status": "completed",
@@ -710,6 +732,7 @@ def _finalize_sync_dispatch(
         "ai_response": ai_text,
         "scaffold_manifest": scaffold_manifest,
         "multi_file_manifest": multi_file_manifest,
+        "terminal_commands": terminal_commands,
         "scaffold_error": scaffold_error,
         "tokens_saved": effective_saved,
     }
@@ -747,11 +770,20 @@ def enqueue_dispatch_job(req: DispatchRequest):
                 status_code=503,
                 detail="Ollama is not installed or running. Open Models & Keys in PrismIDE to install/start Ollama, or switch to Gemini Web / API Key.",
             )
+        selected_model = req.ollama_model
+        installed_info = list_ollama_models()
+        installed_names = [
+            str(m.get("name")) for m in (installed_info.get("models") or []) if m.get("name")
+        ]
+        if installed_names and selected_model not in installed_names:
+            family_prefix = selected_model.split(":", 1)[0]
+            family_match = next((n for n in installed_names if n.startswith(family_prefix)), None)
+            selected_model = family_match or installed_names[0]
         try:
             resp = httpx.post(
                 f"{OLLAMA_BASE_URL}/api/chat",
                 json={
-                    "model": req.ollama_model,
+                    "model": selected_model,
                     "messages": [{"role": "user", "content": req.assembled_prompt}],
                     "stream": False,
                 },
@@ -760,7 +792,7 @@ def enqueue_dispatch_job(req: DispatchRequest):
             if resp.status_code == 404:
                 raise HTTPException(
                     status_code=404,
-                    detail=f"Local model '{req.ollama_model}' is not downloaded in Ollama yet. Open Models & Keys and install or select an installed model.",
+                    detail=f"Local model '{selected_model}' is not downloaded in Ollama yet. Open Models & Keys and install or select an installed model.",
                 )
             resp.raise_for_status()
             ai_text = resp.json()["message"]["content"]
@@ -768,7 +800,7 @@ def enqueue_dispatch_job(req: DispatchRequest):
             raise
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Ollama local error: {exc}")
-        return _finalize_sync_dispatch(req, ai_text, "ollama_local", req.ollama_model)
+        return _finalize_sync_dispatch(req, ai_text, "ollama_local", selected_model)
 
     # Default: Queue job for the Gemini Chrome extension bridge
     target_model = select_dynamic_gemini_model(
@@ -792,6 +824,7 @@ def enqueue_dispatch_job(req: DispatchRequest):
         "language": req.language,
         "target_symbol": req.target_symbol,
         "tokens_saved": req.tokens_saved,
+        "sliced_tokens": req.sliced_tokens,
         "created_at": time.time(),
     }
     return {
@@ -829,6 +862,7 @@ def submit_job_result(res: JobResultPayload):
     scaffold_manifest = None
     scaffold_error = None
     multi_file_manifest = None
+    terminal_commands = extract_terminal_commands(res.ai_response)
 
     if job_meta.get("task_type") == "scaffold":
         try:
@@ -854,6 +888,7 @@ def submit_job_result(res: JobResultPayload):
         "provider": res.provider,
         "scaffold_manifest": scaffold_manifest,
         "multi_file_manifest": multi_file_manifest,
+        "terminal_commands": terminal_commands,
         "scaffold_error": scaffold_error,
         "tokens_saved": effective_saved,
         "completed_at": time.time(),
@@ -864,6 +899,11 @@ def submit_job_result(res: JobResultPayload):
         and "raw_prompt" in job_meta
         and "sliced_code" in job_meta
     ):
+        response_tokens = count_tokens(res.ai_response)
+        cache_entry_tokens = max(
+            int(job_meta.get("tokens_saved", 0) or 0),
+            max(0, int(job_meta.get("sliced_tokens", 0) or 0)) + response_tokens,
+        )
         cache.store(
             prompt=job_meta["raw_prompt"],
             sliced_code=job_meta["sliced_code"],
@@ -872,7 +912,7 @@ def submit_job_result(res: JobResultPayload):
             task_type=job_meta.get("task_type", "general"),
             language=job_meta.get("language", "python"),
             target_symbol=job_meta.get("target_symbol"),
-            tokens_saved=job_meta.get("tokens_saved", 0),
+            tokens_saved=cache_entry_tokens,
         )
     return {
         "status": "recorded",

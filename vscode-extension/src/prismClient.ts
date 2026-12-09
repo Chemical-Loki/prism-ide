@@ -64,6 +64,8 @@ export interface PrismRunResult {
   isScaffold: boolean;
   scaffoldManifest?: ScaffoldManifest;
   multiFileManifest?: ScaffoldManifest;
+  terminalCommands?: string[];
+  slicedCode?: string;
   scaffoldError?: string;
 }
 
@@ -127,6 +129,10 @@ export function inferTaskTypeFromPrompt(prompt: string, isEmptyWorkspace: boolea
   const lower = prompt.toLowerCase();
   if (
     /\b(scaffold|create project|new project|from scratch|boilerplate)\b/.test(lower) ||
+    /\b(create|make|add|generate|write)\s+(?:a\s+)?(?:new\s+|separate\s+)?file\b/.test(lower) ||
+    /\b(create|make|add|generate|write)\b[\s\S]*\b[\w.\-/]+\.(?:py|ts|tsx|js|jsx|html|css|go|rs|java|cpp|c|json|md)\b/.test(
+      lower
+    ) ||
     /\b(\d+|two|three|four|five|multiple|both|separate)\s+files?\b/.test(lower) ||
     /\b(one imports the other|imports? from (?:the )?other)\b/.test(lower)
   ) {
@@ -134,6 +140,9 @@ export function inferTaskTypeFromPrompt(prompt: string, isEmptyWorkspace: boolea
   }
   if (/\b(fix|error|bug|broken|crash|traceback|indent|indentation|syntax|failing|debug|resolve)\b/.test(lower)) {
     return 'fix_error';
+  }
+  if (/\b(run|execute|terminal|shell|command|pip\s+install|npm\s+install|start\s+server)\b/.test(lower)) {
+    return 'general';
   }
   if (/\b(refactor|clean up|cleanup|optimize|simplify|rewrite|improve|update)\b/.test(lower)) {
     return 'refactor';
@@ -376,6 +385,24 @@ export async function clearBackendCache(backendUrl: string, includeLedger = fals
   try {
     const res = await fetch(`${backendUrl}/cache/clear?include_ledger=${includeLedger}`, {
       method: 'DELETE',
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function invalidateBackendCacheEntry(
+  backendUrl: string,
+  prompt: string,
+  slicedCode: string,
+  taskType: string
+): Promise<boolean> {
+  try {
+    const res = await fetch(`${backendUrl}/cache/invalidate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt, sliced_code: slicedCode, task_type: taskType }),
     });
     return res.ok;
   } catch {
@@ -700,6 +727,10 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
       reductionPct: Number(slice.reduction_pct ?? 0),
       isScaffold: false,
       multiFileManifest: queryData.multi_file_manifest || undefined,
+      terminalCommands: Array.isArray(queryData.terminal_commands)
+        ? queryData.terminal_commands
+        : undefined,
+      slicedCode: typeof slice.sliced_code === 'string' ? slice.sliced_code : '',
     };
   }
 
@@ -769,6 +800,10 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
     isScaffold: Boolean(queryData.is_scaffold || assembly.task_type === 'scaffold'),
     scaffoldManifest: jobResult.scaffold_manifest,
     multiFileManifest: jobResult.multi_file_manifest || undefined,
+    terminalCommands: Array.isArray(jobResult.terminal_commands)
+      ? jobResult.terminal_commands
+      : undefined,
+    slicedCode: typeof slice.sliced_code === 'string' ? slice.sliced_code : '',
     scaffoldError: jobResult.scaffold_error,
   };
 }

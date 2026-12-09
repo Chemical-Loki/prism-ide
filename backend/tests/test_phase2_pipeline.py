@@ -272,6 +272,60 @@ def test_cache_lru_eviction_and_stats_breakdown(tmp_path):
     assert len(c.recent(limit=5)) == 2
 
 
+def test_cache_language_alias_normalization_and_invalidation(isolated_client):
+    # Storing with raw file extension "py" normalizes to "python" so empty-code semantic lookups match
+    isolated_client.post(
+        "/cache/store",
+        json={
+            "prompt": "Explain how to write a Python health check",
+            "sliced_code": "",
+            "ai_response": "Use FastAPI GET /health returning status ok.",
+            "provider": "ollama_local",
+            "task_type": "explain",
+            "language": "py",
+            "tokens_saved": 0,
+        },
+    )
+
+    hit = isolated_client.post(
+        "/query",
+        json={
+            "filename": "app.py",
+            "code": "",
+            "workspace_files": ["app.py"],
+            "prompt": "Describe how to create a Python health check endpoint",
+            "task_type": "explain",
+            "similarity_threshold": 0.72,
+        },
+    ).json()
+    assert hit["dispatch_to_ai"] is False
+    assert hit["cache"]["match_type"] == "semantic_vector"
+    assert hit["cache"]["effective_tokens_saved"] > 0
+
+    inv = isolated_client.post(
+        "/cache/invalidate",
+        json={
+            "prompt": "Explain how to write a Python health check",
+            "sliced_code": "",
+            "task_type": "explain",
+        },
+    )
+    assert inv.status_code == 200
+    assert inv.json()["removed"] == 1
+
+    after_inv = isolated_client.post(
+        "/query",
+        json={
+            "filename": "app.py",
+            "code": "",
+            "workspace_files": ["app.py"],
+            "prompt": "Explain how to write a Python health check",
+            "task_type": "explain",
+        },
+    ).json()
+    assert after_inv["dispatch_to_ai"] is True
+
+
 def test_dynamic_model_selection_complexity_and_safety(monkeypatch):
     monkeypatch.setattr(
         main,

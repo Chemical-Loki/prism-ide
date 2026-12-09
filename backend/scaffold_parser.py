@@ -5,9 +5,61 @@ from typing import Any
 
 META_BLOCK_RE = re.compile(r"<<<PRISM_META>>>(.*?)<<<END_PRISM_META>>>", re.DOTALL)
 FILE_BLOCK_RE = re.compile(
-    r"<<<PRISM_FILE:\s*([^\n>]+?)\s*>>>\r?\n(.*?)<<<END_PRISM_FILE>>>",
+    r"<<<PRISM_FILE:\s*([^\n>]+?)\s*>>>[ \t]*(?:\r?\n)?(.*?)<<<END_PRISM_FILE>>>",
     re.DOTALL,
 )
+CMD_BLOCK_RE = re.compile(
+    r"(?:<{1,3}PRISM_(?:CMD|TERMINAL)>{1,3}|(?:^|\n)>{2,3})[ \t]*(?:\r?\n)?(.*?)<{1,3}END_PRISM_(?:CMD|TERMINAL)>{1,3}",
+    re.DOTALL,
+)
+SHELL_FENCE_RE = re.compile(
+    r"```(?:bash|sh|zsh|shell|console|powershell|cmd)[ \t]*\r?\n([\s\S]*?)```",
+    re.IGNORECASE,
+)
+UNTAGGED_FENCE_RE = re.compile(r"```(?:text|txt)?[ \t]*\r?\n([\s\S]*?)```", re.IGNORECASE)
+CLI_LINE_RE = re.compile(
+    r"^(?:\$\s+|>\s+)?(?:python3?|py|pytest|pip3?|npm|npx|yarn|pnpm|node|uvicorn|flask|go\s+run|cargo\s+run|javac?|gcc|g\+\+|make|git|cd|bash|sh)\b"
+)
+
+
+def extract_terminal_commands(raw_response: str) -> list[str]:
+    """Extracts terminal/shell commands proposed by any LLM across <<<PRISM_CMD>>> or shell fences."""
+    text = (raw_response or "").strip()
+    if not text:
+        return []
+
+    raw_blocks = CMD_BLOCK_RE.findall(text)
+    if not raw_blocks:
+        # Ignore shell blocks that actually wrap delimiter manifests
+        raw_blocks = [
+            b
+            for b in SHELL_FENCE_RE.findall(text)
+            if "<<<PRISM_FILE:" not in b and "<<<PRISM_META>>>" not in b
+        ]
+    if not raw_blocks:
+        # Handle models that emit untagged/text fences containing only CLI runner lines
+        for b in UNTAGGED_FENCE_RE.findall(text):
+            if "<<<PRISM_FILE:" in b or "<<<PRISM_META>>>" in b:
+                continue
+            cand_lines = [l.strip() for l in b.splitlines() if l.strip() and not l.strip().startswith("#")]
+            if 1 <= len(cand_lines) <= 6 and all(CLI_LINE_RE.match(l) for l in cand_lines):
+                raw_blocks.append(b)
+
+    commands: list[str] = []
+    seen: set[str] = set()
+    for block in raw_blocks:
+        for line in block.splitlines():
+            cleaned = line.strip()
+            if not cleaned or cleaned.startswith("#"):
+                continue
+            if cleaned.startswith("$ "):
+                cleaned = cleaned[2:].strip()
+            elif cleaned.startswith("> "):
+                cleaned = cleaned[2:].strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                commands.append(cleaned)
+    return commands
 
 
 def sanitize_relative_path(raw_path: str) -> str:
@@ -186,13 +238,23 @@ def parse_scaffold_manifest(raw_response: str) -> dict[str, Any]:
             if safe_path in seen_paths:
                 continue
             seen_paths.add(safe_path)
-            cleaned_content = content.rstrip("\r\n")
+            cleaned_content = content.strip("\r\n")
             inner_fence = re.match(
                 r"^\s*```[\w+-]*[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$",
                 cleaned_content,
             )
             if inner_fence:
-                cleaned_content = inner_fence.group(1).rstrip("\r\n")
+                cleaned_content = inner_fence.group(1).strip("\r\n")
+            for quote_tok in ('"""', "'''"):
+                if (
+                    cleaned_content.startswith(quote_tok)
+                    and cleaned_content.endswith(quote_tok)
+                    and len(cleaned_content) > 6
+                ):
+                    inner_q = cleaned_content[3:-3].strip("\r\n")
+                    if quote_tok not in inner_q:
+                        cleaned_content = inner_q
+                    break
             sanitized_files.append({"path": safe_path, "content": cleaned_content})
 
         if not sanitized_files:

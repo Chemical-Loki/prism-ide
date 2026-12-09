@@ -12,6 +12,24 @@ _MODEL = None
 _MODEL_LOCK = threading.Lock()
 
 
+_LANG_ALIASES: dict[str, str] = {
+    "py": "python",
+    "js": "javascript",
+    "jsx": "javascript",
+    "ts": "typescript",
+    "tsx": "tsx",
+    "htm": "html",
+    "cc": "cpp",
+    "rs": "rust",
+    "cs": "csharp",
+}
+
+
+def _normalize_language(language: str) -> str:
+    clean = (language or "python").strip().lower().lstrip(".")
+    return _LANG_ALIASES.get(clean, clean or "python")
+
+
 def _get_embedder():
     """Lazy-loads all-MiniLM-L6-v2 once so FastAPI startup stays instantaneous."""
     global _MODEL
@@ -99,6 +117,11 @@ class SemanticPromptCache:
                 )
                 """
             )
+            for alias, canonical in _LANG_ALIASES.items():
+                conn.execute(
+                    "UPDATE prompt_cache SET language = ? WHERE LOWER(language) = ?",
+                    (canonical, alias),
+                )
             conn.commit()
 
     def _is_expired(self, row: sqlite3.Row, now: float) -> bool:
@@ -138,6 +161,7 @@ class SemanticPromptCache:
     ) -> dict[str, Any] | None:
         exact_key = _compute_exact_key(prompt, sliced_code, task_type)
         code_hash = _compute_code_hash(sliced_code)
+        norm_lang = _normalize_language(language)
         now = time.time()
 
         with self._lock, self._connect() as conn:
@@ -176,7 +200,7 @@ class SemanticPromptCache:
             else:
                 candidates = conn.execute(
                     "SELECT * FROM prompt_cache WHERE task_type = ? AND language = ? AND code_hash = ?",
-                    (task_type, language, code_hash),
+                    (task_type, norm_lang, code_hash),
                 ).fetchall()
 
             candidates = [r for r in candidates if not self._is_expired(r, now)]
@@ -224,6 +248,7 @@ class SemanticPromptCache:
     ) -> None:
         exact_key = _compute_exact_key(prompt, sliced_code, task_type)
         code_hash = _compute_code_hash(sliced_code)
+        norm_lang = _normalize_language(language)
         vec_bytes = _embed_text(f"{task_type}: {prompt.strip()}").tobytes()
         now = time.time()
 
@@ -237,6 +262,7 @@ class SemanticPromptCache:
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
                 ON CONFLICT(exact_key) DO UPDATE SET
+                    language = excluded.language,
                     ai_response = excluded.ai_response,
                     provider = excluded.provider,
                     tokens_saved = excluded.tokens_saved,
@@ -246,7 +272,7 @@ class SemanticPromptCache:
                     exact_key,
                     code_hash,
                     task_type,
-                    language,
+                    norm_lang,
                     target_symbol,
                     prompt.strip(),
                     sliced_code,
@@ -286,6 +312,16 @@ class SemanticPromptCache:
                 (safe_limit,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def invalidate(self, prompt: str, sliced_code: str, task_type: str = "general") -> int:
+        exact_key = _compute_exact_key(prompt, sliced_code, task_type)
+        with self._lock, self._connect() as conn:
+            deleted = conn.execute(
+                "DELETE FROM prompt_cache WHERE exact_key = ?",
+                (exact_key,),
+            ).rowcount
+            conn.commit()
+            return int(deleted or 0)
 
     def clear(self, include_ledger: bool = False) -> dict[str, int]:
         with self._lock, self._connect() as conn:

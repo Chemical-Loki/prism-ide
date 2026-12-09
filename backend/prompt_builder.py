@@ -80,10 +80,29 @@ def build_assembled_prompt(
         f"```\n{sliced_code}\n```",
     ]
 
-    if re.search(r"\b(\d+|two|three|four|five|multiple|both|separate)\s+files?\b|imports?\s+the\s+other", user_prompt, re.I):
+    if re.search(
+        r"\b(\d+|two|three|four|five|multiple|both|separate)\s+files?\b|imports?\s+the\s+other|\b(create|make|add|generate|write)\s+(?:a\s+)?(?:new\s+|separate\s+)?file\b",
+        user_prompt,
+        re.I,
+    ):
         sections.append(
             "[MULTI-FILE OUTPUT FORMAT]\n"
-            "If creating or editing multiple files, output EVERY file inside <<<PRISM_FILE: relative/path.ext>>> ... <<<END_PRISM_FILE>>> blocks."
+            "If creating or editing files by name, output EVERY file on new lines inside <<<PRISM_FILE: relative/path.ext>>> ... <<<END_PRISM_FILE>>> blocks (no triple-quote wrappers)."
+        )
+
+    if re.search(
+        r"\b(run|execute|terminal|shell|command|cli|pip\s+install|npm\s+install|pytest|uvicorn|npm\s+run|git\s+)\b",
+        user_prompt,
+        re.I,
+    ):
+        sections.append(
+            "[TERMINAL COMMAND FORMAT]\n"
+            "If the user asks to run, execute, test, install, or build code in the terminal, do NOT output or rewrite source files unless edits were requested. "
+            "Output ONLY the exact terminal command(s) inside:\n"
+            "<<<PRISM_CMD>>>\n"
+            "command here\n"
+            "<<<END_PRISM_CMD>>>\n"
+            "Every proposed command will be shown to the user for Accept / Decline approval before running."
         )
 
     # Attach cross-file caller/callee context if a stderr traceback was supplied
@@ -160,9 +179,9 @@ def build_scaffold_prompt(
         "<<<END_PRISM_FILE>>>\n"
         "```\n\n"
         "[RULES]\n"
-        "1. Output every requested file cleanly; include config/dependency files (e.g. requirements.txt, package.json) when building a full project.\n"
-        "2. Write complete, runnable implementations—never emit TODO placeholders.\n"
-        "3. Every file MUST start with <<<PRISM_FILE: relative/path>>> and end with <<<END_PRISM_FILE>>>.\n\n"
+        "1. Output every requested file cleanly; include config/dependency files (e.g. requirements.txt, package.json) only if third-party packages are needed.\n"
+        "2. Write complete, runnable implementations—never emit TODO placeholders, and if multiple files interact, use explicit import/from statements matching the filenames.\n"
+        "3. Put a newline right after <<<PRISM_FILE: relative/path>>>, do NOT wrap file code in \"\"\" quotes, and end every file with <<<END_PRISM_FILE>>>.\n\n"
         f"[USER REQUEST]\n{user_prompt.strip()}"
     )
 

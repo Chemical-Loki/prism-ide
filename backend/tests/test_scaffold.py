@@ -152,3 +152,58 @@ def test_extract_multifile_manifest_from_comment_labeled_fences():
     assert [f["path"] for f in manifest["files"]] == ["math_utils.py", "main.py"]
     assert "def multiply(a, b):" in manifest["files"][0]["content"]
     assert "from math_utils import multiply" in manifest["files"][1]["content"]
+
+
+def test_parse_scaffold_strips_inline_triple_quotes_without_newline():
+    raw = (
+        "```text\n"
+        "<<<PRISM_META>>>\n"
+        "project_name: import_example\n"
+        "run_command: python src/main.py\n"
+        "<<<END_PRISM_META>>>\n\n"
+        '<<<PRISM_FILE: src/helper.py>>>"""\n'
+        "def greet(name):\n"
+        '    return f"Hello {name}"\n'
+        '"""\n'
+        "<<<END_PRISM_FILE>>>\n\n"
+        '<<<PRISM_FILE: src/main.py>>>"""\n'
+        "from helper import greet\n"
+        'print(greet("World"))\n'
+        '"""\n'
+        "<<<END_PRISM_FILE>>>\n"
+        "```"
+    )
+    manifest = parse_scaffold_manifest(raw)
+    assert [f["path"] for f in manifest["files"]] == ["src/helper.py", "src/main.py"]
+    assert manifest["files"][0]["content"].startswith("def greet")
+    assert '"""' not in manifest["files"][0]["content"]
+    assert manifest["files"][1]["content"].startswith("from helper import greet")
+
+
+def test_extract_terminal_commands_for_all_providers():
+    from scaffold_parser import extract_terminal_commands
+
+    raw_cmd_block = (
+        "Run tests using pytest:\n"
+        "<<<PRISM_CMD>>>\n"
+        "$ pip install -r requirements.txt\n"
+        "# run unit tests\n"
+        "pytest backend/tests -v\n"
+        "<<<END_PRISM_CMD>>>"
+    )
+    assert extract_terminal_commands(raw_cmd_block) == [
+        "pip install -r requirements.txt",
+        "pytest backend/tests -v",
+    ]
+
+    raw_bash_fence = "```bash\npython3 main.py --port 8000\n```"
+    assert extract_terminal_commands(raw_bash_fence) == ["python3 main.py --port 8000"]
+
+    truncated_prefix = ">>>pytest test_sample.py\n<<<END_PRISM_CMD>>>"
+    assert extract_terminal_commands(truncated_prefix) == ["pytest test_sample.py"]
+
+    short_brackets = "<<<PRISM_CMD>>\npytest -q\n<<<END_PRISM_CMD>>>"
+    assert extract_terminal_commands(short_brackets) == ["pytest -q"]
+
+    untagged_cli = "Run your script:\n```\npython main.py\n```"
+    assert extract_terminal_commands(untagged_cli) == ["python main.py"]

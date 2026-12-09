@@ -51,19 +51,55 @@ function suggestFilenameForBlock(block: ExtractedCodeBlock, taskType?: string): 
   return base;
 }
 
+const SHELL_FENCE_LANGS = new Set([
+  'bash',
+  'sh',
+  'zsh',
+  'shell',
+  'console',
+  'powershell',
+  'pwsh',
+  'cmd',
+  'bat',
+]);
+
+function looksLikeShellCommandBlock(code: string): boolean {
+  const lines = code
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'));
+  if (lines.length === 0 || lines.length > 8) {
+    return false;
+  }
+  const cliLineRe =
+    /^(?:\$\s+|>\s+)?(?:python3?|py|pytest|pip3?|npm|npx|yarn|pnpm|node|uvicorn|flask|go\s+run|cargo\s+run|javac?|gcc|g\+\+|make|git|cd|ls|bash|sh)\b/;
+  return lines.every((l) => cliLineRe.test(l));
+}
+
 function extractCodeBlock(aiResponse: string): ExtractedCodeBlock | null {
+  const cleanedResponse = aiResponse
+    .replace(
+      /(?:<{1,3}PRISM_(?:CMD|TERMINAL)>{1,3}|(?:^|\n)>{2,3})[\s\S]*?<{1,3}END_PRISM_(?:CMD|TERMINAL)>{1,3}/g,
+      ''
+    )
+    .trim();
+  if (!cleanedResponse) {
+    return null;
+  }
+
   const fencedMatches = Array.from(
-    aiResponse.matchAll(/```([\w+-]*)[ \t]*(?:\r?\n|\s)([\s\S]*?)```/g)
+    cleanedResponse.matchAll(/```([\w+-]*)[ \t]*(?:\r?\n|\s)([\s\S]*?)```/g)
   );
   if (fencedMatches.length > 0) {
     let best: ExtractedCodeBlock | null = null;
     for (const m of fencedMatches) {
+      const lang = (m[1] || '').toLowerCase();
       const code = m[2].replace(/\r\n/g, '\n').replace(/\n+$/, '');
-      if (!code.trim()) {
+      if (!code.trim() || SHELL_FENCE_LANGS.has(lang) || looksLikeShellCommandBlock(code)) {
         continue;
       }
       if (!best || code.length > best.code.length) {
-        best = { lang: (m[1] || '').toLowerCase(), code };
+        best = { lang, code };
       }
     }
     if (best) {
@@ -72,16 +108,17 @@ function extractCodeBlock(aiResponse: string): ExtractedCodeBlock | null {
   }
 
   // Handle unclosed trailing code fence from truncated/small local model outputs
-  const unclosed = aiResponse.match(/```([\w+-]*)[ \t]*\r?\n([\s\S]+)$/);
+  const unclosed = cleanedResponse.match(/```([\w+-]*)[ \t]*\r?\n([\s\S]+)$/);
   if (unclosed && unclosed[2].trim()) {
-    return {
-      lang: (unclosed[1] || '').toLowerCase(),
-      code: unclosed[2].replace(/\r\n/g, '\n').replace(/\n+$/, ''),
-    };
+    const lang = (unclosed[1] || '').toLowerCase();
+    const code = unclosed[2].replace(/\r\n/g, '\n').replace(/\n+$/, '');
+    if (!SHELL_FENCE_LANGS.has(lang) && !looksLikeShellCommandBlock(code)) {
+      return { lang, code };
+    }
   }
 
   // Handle raw code emitted without markdown backticks by small local models
-  const trimmed = aiResponse.trim();
+  const trimmed = cleanedResponse;
   if (
     /^(?:import\s+\w+|from\s+\w+\s+import|def\s+\w+\(|async\s+def\s+\w+\(|class\s+\w+|function\s+\w+|export\s+|const\s+\w+\s*=)/m.test(
       trimmed
@@ -90,7 +127,7 @@ function extractCodeBlock(aiResponse: string): ExtractedCodeBlock | null {
   ) {
     return {
       lang: /\bdef\s+\w+|\bfrom\s+\w+\s+import\b/.test(trimmed) ? 'python' : '',
-      code: aiResponse.replace(/\r\n/g, '\n').replace(/\n+$/, ''),
+      code: trimmed.replace(/\r\n/g, '\n').replace(/\n+$/, ''),
     };
   }
 

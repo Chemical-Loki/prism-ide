@@ -11,7 +11,7 @@ export interface ScaffoldManifest {
 }
 
 const META_BLOCK_RE = /<<<PRISM_META>>>([\s\S]*?)<<<END_PRISM_META>>>/;
-const FILE_BLOCK_RE = /<<<PRISM_FILE:\s*([^\n>]+?)\s*>>>\r?\n([\s\S]*?)<<<END_PRISM_FILE>>>/g;
+const FILE_BLOCK_RE = /<<<PRISM_FILE:\s*([^\n>]+?)\s*>>>[ \t]*(?:\r?\n)?([\s\S]*?)<<<END_PRISM_FILE>>>/g;
 const MD_FILE_FENCE_RE =
   /(?:^|\n)[ \t]*(?:#{1,6}[ \t]*|\*\*|[-*]|\d+\.|File(?:\s+\d+)?:|[ \t]|`)*([A-Za-z0-9_.\-/]+\.[A-Za-z0-9_+-]+)(?:`|\*\*|:|[ \t])*\r?\n```[\w+-]*[ \t]*\r?\n([\s\S]*?)```/gm;
 const FENCE_BLOCK_RE = /```([\w+-]*)[ \t]*\r?\n([\s\S]*?)```/g;
@@ -185,10 +185,23 @@ export function parseScaffoldManifest(rawResponse: string): ScaffoldManifest {
       const safePath = sanitizeRelativePath(match[1]);
       if (seen.has(safePath)) continue;
       seen.add(safePath);
-      let cleanedContent = match[2].replace(/\r?\n$/, '');
+      let cleanedContent = match[2].replace(/^\r?\n+|\r?\n+$/g, '');
       const innerFence = /^\s*```[\w+-]*[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$/.exec(cleanedContent);
       if (innerFence) {
-        cleanedContent = innerFence[1].replace(/\r?\n$/, '');
+        cleanedContent = innerFence[1].replace(/^\r?\n+|\r?\n+$/g, '');
+      }
+      for (const q of ['"""', "'''"]) {
+        if (
+          cleanedContent.startsWith(q) &&
+          cleanedContent.endsWith(q) &&
+          cleanedContent.length > 6
+        ) {
+          const innerQ = cleanedContent.slice(3, -3).replace(/^\r?\n+|\r?\n+$/g, '');
+          if (!innerQ.includes(q)) {
+            cleanedContent = innerQ;
+          }
+          break;
+        }
       }
       sanitizedFiles.push({ path: safePath, content: cleanedContent });
     }

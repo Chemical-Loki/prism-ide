@@ -13,13 +13,76 @@ export interface ScaffoldManifest {
   files: ScaffoldFile[];
 }
 
-export async function runCommandInTerminal(projectName: string, command: string): Promise<void> {
-  if (!command.trim()) {
+export interface PendingTerminalCommand {
+  id: string;
+  label: string;
+  command: string;
+  cwd: string;
+  status: 'pending' | 'accepted' | 'declined';
+}
+
+const pendingTerminalCommands = new Map<string, PendingTerminalCommand>();
+
+function getOrCreatePrismTerminal(label: string, cwd: string): vscode.Terminal {
+  const targetName = label.trim() || 'PrismIDE Terminal';
+  const existing = vscode.window.terminals.find((t) => t.name === targetName);
+  if (existing) {
+    return existing;
+  }
+  return vscode.window.createTerminal({
+    name: targetName,
+    cwd: cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+  });
+}
+
+function executeInTerminal(label: string, command: string, cwd: string): void {
+  const cleaned = command.trim();
+  if (!cleaned) {
     return;
   }
-  const terminal = vscode.window.createTerminal(`PrismIDE: ${projectName}`);
-  terminal.show();
-  terminal.sendText(command);
+  const terminal = getOrCreatePrismTerminal(label, cwd);
+  terminal.show(true);
+  terminal.sendText(cleaned, true);
+}
+
+export function stageTerminalCommand(
+  command: string,
+  label = 'PrismIDE Terminal'
+): PendingTerminalCommand | null {
+  const cleaned = command.trim();
+  if (!cleaned) {
+    return null;
+  }
+  const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || process.cwd();
+  const id = `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const entry: PendingTerminalCommand = {
+    id,
+    label,
+    command: cleaned,
+    cwd,
+    status: 'pending',
+  };
+  pendingTerminalCommands.set(id, entry);
+  return entry;
+}
+
+export function acceptTerminalCommand(cmdId: string): PendingTerminalCommand | null {
+  const entry = pendingTerminalCommands.get(cmdId);
+  if (!entry || entry.status !== 'pending') {
+    return null;
+  }
+  entry.status = 'accepted';
+  executeInTerminal(entry.label, entry.command, entry.cwd);
+  return entry;
+}
+
+export function declineTerminalCommand(cmdId: string): PendingTerminalCommand | null {
+  const entry = pendingTerminalCommands.get(cmdId);
+  if (!entry || entry.status !== 'pending') {
+    return null;
+  }
+  entry.status = 'declined';
+  return entry;
 }
 
 export interface StagedScaffold {

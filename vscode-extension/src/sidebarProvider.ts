@@ -15,6 +15,7 @@ import {
   getOllamaModel,
   getOllamaSetupStatus,
   getProviderMode,
+  invalidateBackendCacheEntry,
   previewActiveContext,
   ProviderMode,
   setOllamaModel,
@@ -31,9 +32,12 @@ import {
 } from './diffReviewer';
 import {
   acceptStagedScaffold,
+  acceptTerminalCommand,
   declineStagedScaffold,
-  runCommandInTerminal,
+  declineTerminalCommand,
+  PendingTerminalCommand,
   stageScaffoldFiles,
+  stageTerminalCommand,
 } from './scaffoldMaterializer';
 import { PrismStatusBar } from './statusBar';
 
@@ -49,6 +53,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   private selectedQuant = 'q4_K_M';
   private previewTimer: NodeJS.Timeout | undefined;
   private pullTimers = new Set<NodeJS.Timeout>();
+  private proposalCacheMeta = new Map<string, { prompt: string; slicedCode: string; taskType: string }>();
   private disposables: vscode.Disposable[] = [];
 
   constructor(
@@ -443,6 +448,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       }
       case 'acceptDiff': {
         if (typeof msg.proposalId === 'string') {
+          this.proposalCacheMeta.delete(msg.proposalId);
           const ok = await acceptDiffProposal(msg.proposalId);
           this.post({
             type: 'diffResolved',
@@ -456,11 +462,17 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       case 'declineDiff': {
         if (typeof msg.proposalId === 'string') {
           await declineDiffProposal(msg.proposalId);
+          const meta = this.proposalCacheMeta.get(msg.proposalId);
+          this.proposalCacheMeta.delete(msg.proposalId);
+          if (meta) {
+            await invalidateBackendCacheEntry(backendUrl, meta.prompt, meta.slicedCode, meta.taskType);
+          }
           this.post({
             type: 'diffResolved',
             proposalId: msg.proposalId,
             status: 'declined',
           });
+          await this.refreshStatusAndContext();
         }
         break;
       }
@@ -490,7 +502,46 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       case 'runScaffoldCommand': {
         const projectName = String(msg.projectName || 'PrismIDE');
         const cmd = String(msg.command || '');
-        await runCommandInTerminal(projectName, cmd);
+        const stagedCmd = stageTerminalCommand(cmd, `PrismIDE: ${projectName}`);
+        if (stagedCmd) {
+          this.post({ type: 'terminalCommandStaged', proposal: stagedCmd });
+        }
+        break;
+      }
+      case 'stageManualTerminalCommand': {
+        const cmd = String(msg.command || '');
+        const stagedCmd = stageTerminalCommand(cmd, 'PrismIDE Terminal');
+        if (stagedCmd) {
+          this.post({ type: 'terminalCommandStaged', proposal: stagedCmd });
+        }
+        break;
+      }
+      case 'acceptTerminalCommand': {
+        const cmdId = String(msg.cmdId || '');
+        this.proposalCacheMeta.delete(cmdId);
+        const resolved = acceptTerminalCommand(cmdId);
+        this.post({
+          type: 'terminalCommandResolved',
+          cmdId,
+          status: resolved ? 'accepted' : 'declined',
+          command: resolved?.command || '',
+        });
+        break;
+      }
+      case 'declineTerminalCommand': {
+        const cmdId = String(msg.cmdId || '');
+        declineTerminalCommand(cmdId);
+        const meta = this.proposalCacheMeta.get(cmdId);
+        this.proposalCacheMeta.delete(cmdId);
+        if (meta) {
+          await invalidateBackendCacheEntry(backendUrl, meta.prompt, meta.slicedCode, meta.taskType);
+          await this.refreshStatusAndContext();
+        }
+        this.post({
+          type: 'terminalCommandResolved',
+          cmdId,
+          status: 'declined',
+        });
         break;
       }
       case 'runPrompt': {
@@ -557,6 +608,12 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       let scaffoldData: Record<string, unknown> | null = null;
 
       const activeManifest = result.scaffoldManifest || result.multiFileManifest;
+      const hasTerminalProposals = Boolean(result.terminalCommands && result.terminalCommands.length > 0);
+      const isPureRunPrompt =
+        hasTerminalProposals &&
+        result.taskType === 'general' &&
+        !/\b(edit|modify|change|update|fix|refactor|rewrite|add|implement|write|create)\b/i.test(promptText);
+
       if ((result.isScaffold && activeManifest) || result.multiFileManifest) {
         if (activeManifest) {
           const staged = await stageScaffoldFiles(activeManifest, this.outputChannel);
@@ -571,7 +628,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
             };
           }
         }
-      } else {
+      } else if (!isPureRunPrompt) {
         const proposal = await stageDiffProposal(
           result.aiResponse,
           result.taskType,
@@ -580,6 +637,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
           result.targetDoc
         );
         if (proposal) {
+          this.proposalCacheMeta.set(proposal.id, {
+            prompt: promptText,
+            slicedCode: result.slicedCode || '',
+            taskType: result.taskType,
+          });
           await openDiffProposal(proposal.id);
           diffProposalData = {
             id: proposal.id,
@@ -588,6 +650,30 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
             existedBefore: proposal.existedBefore,
             status: 'pending',
           };
+        }
+      }
+
+      const terminalProposals: PendingTerminalCommand[] = [];
+      const scaffoldCmdSet = new Set<string>(
+        [
+          ...((activeManifest?.setup_commands as string[] | undefined) || []),
+          activeManifest?.run_command || '',
+        ]
+          .map((c) => c.trim())
+          .filter(Boolean)
+      );
+      for (const cmd of result.terminalCommands || []) {
+        if (scaffoldData && scaffoldCmdSet.has(cmd.trim())) {
+          continue;
+        }
+        const stagedCmd = stageTerminalCommand(cmd, 'PrismIDE Terminal');
+        if (stagedCmd) {
+          this.proposalCacheMeta.set(stagedCmd.id, {
+            prompt: promptText,
+            slicedCode: result.slicedCode || '',
+            taskType: result.taskType,
+          });
+          terminalProposals.push(stagedCmd);
         }
       }
 
@@ -614,6 +700,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
           scaffoldError: result.scaffoldError,
           diffProposal: diffProposalData,
           scaffold: scaffoldData,
+          terminalProposals,
         },
       });
 
@@ -1278,7 +1365,10 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   <div class="composer">
     <div class="context-bar">
       <div id="contextLabel" class="context-text">Inspecting active file...</div>
-      <button id="sliceToggleBtn" class="pill-btn" title="Toggle between CST Slice and Full File context">CST Slice</button>
+      <div style="display:flex;gap:4px;">
+        <button id="freshToggleBtn" class="pill-btn" title="Bypass cache for next query to get a fresh response">Fresh</button>
+        <button id="sliceToggleBtn" class="pill-btn" title="Toggle between CST Slice and Full File context">CST Slice</button>
+      </div>
     </div>
     <div class="modes" id="modePills">
       <button class="pill-btn active" data-mode="auto">Auto</button>
@@ -1287,7 +1377,12 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       <button class="pill-btn" data-mode="explain">Explain</button>
       <button class="pill-btn" data-mode="write_tests">Tests</button>
       <button class="pill-btn" data-mode="scaffold">Scaffold</button>
-      <button id="tbToggleBtn" class="pill-btn" style="margin-left:auto;">+ Traceback</button>
+      <button id="cmdToggleBtn" class="pill-btn" style="margin-left:auto;">+ Terminal</button>
+      <button id="tbToggleBtn" class="pill-btn">+ Traceback</button>
+    </div>
+    <div id="terminalBar" class="key-row" style="display:none;">
+      <input id="terminalCmdInput" class="text-input" type="text" placeholder="Run command in terminal (prompts Accept / Decline)..." />
+      <button id="stageTerminalBtn" class="pill-btn">Stage</button>
     </div>
     <textarea id="tracebackInput" class="traceback-box" placeholder="Optional: paste stderr traceback or terminal error output..."></textarea>
     <div class="input-row">
@@ -1304,6 +1399,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   let activeOllamaModel = 'qwen2.5-coder:7b';
   let selectedQuant = 'q4_K_M';
   let useFullFile = false;
+  let forceRefreshNext = false;
   let isSending = false;
   const saveableCodes = {};
 
@@ -1322,9 +1418,14 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   const emptyState = document.getElementById('emptyState');
   const contextLabel = document.getElementById('contextLabel');
   const sliceToggleBtn = document.getElementById('sliceToggleBtn');
+  const freshToggleBtn = document.getElementById('freshToggleBtn');
   const promptInput = document.getElementById('promptInput');
   const tracebackInput = document.getElementById('tracebackInput');
   const tbToggleBtn = document.getElementById('tbToggleBtn');
+  const cmdToggleBtn = document.getElementById('cmdToggleBtn');
+  const terminalBar = document.getElementById('terminalBar');
+  const terminalCmdInput = document.getElementById('terminalCmdInput');
+  const stageTerminalBtn = document.getElementById('stageTerminalBtn');
   const sendBtn = document.getElementById('sendBtn');
 
   function esc(str) {
@@ -1379,6 +1480,20 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     s = s.replace(/\`([^\`]+)\`/g, '<code class="inline">$1</code>');
     s = s.replace(/\\*\\*([^*]+)\\*\\*/g, '<strong>$1</strong>');
     return s;
+  }
+
+  function renderTerminalCardHtml(tp) {
+    return '<div class="action-card" id="term-card-' + esc(tp.id) + '">' +
+      '<div class="action-title">' +
+        '<span>Terminal Command (' + esc(tp.label || 'PrismIDE Terminal') + ')</span>' +
+        '<span class="term-status" style="color:var(--warn);">Approval required</span>' +
+      '</div>' +
+      '<pre style="margin:6px 0;padding:6px 8px;border-radius:4px;font-size:11px;">' + esc(tp.command) + '</pre>' +
+      '<div class="btn-row term-btns">' +
+        '<button class="btn-primary" data-term-action="accept" data-cmd-id="' + esc(tp.id) + '">Accept</button>' +
+        '<button class="btn-secondary" data-term-action="decline" data-cmd-id="' + esc(tp.id) + '">Decline</button>' +
+      '</div>' +
+    '</div>';
   }
 
   function setMode(mode) {
@@ -1447,14 +1562,24 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     promptInput.value = '';
     promptInput.style.height = '36px';
 
+    const useFresh = forceRefreshNext;
+    forceRefreshNext = false;
+    freshToggleBtn.classList.remove('active');
+
     vscode.postMessage({
       type: 'runPrompt',
       requestId,
       prompt: text,
       taskType: selectedMode,
       traceback: tracebackInput.value,
+      forceRefresh: useFresh,
     });
   }
+
+  freshToggleBtn.addEventListener('click', () => {
+    forceRefreshNext = !forceRefreshNext;
+    freshToggleBtn.classList.toggle('active', forceRefreshNext);
+  });
 
   document.getElementById('modePills').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-mode]');
@@ -1464,6 +1589,28 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   tbToggleBtn.addEventListener('click', () => {
     tracebackInput.classList.toggle('open');
     tbToggleBtn.classList.toggle('active', tracebackInput.classList.contains('open'));
+  });
+
+  function submitManualTerminalCmd() {
+    const cmd = terminalCmdInput.value.trim();
+    if (!cmd) return;
+    terminalCmdInput.value = '';
+    vscode.postMessage({ type: 'stageManualTerminalCommand', command: cmd });
+  }
+
+  cmdToggleBtn.addEventListener('click', () => {
+    const isOpen = terminalBar.style.display === 'flex';
+    terminalBar.style.display = isOpen ? 'none' : 'flex';
+    cmdToggleBtn.classList.toggle('active', !isOpen);
+    if (!isOpen) terminalCmdInput.focus();
+  });
+
+  stageTerminalBtn.addEventListener('click', submitManualTerminalCmd);
+  terminalCmdInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitManualTerminalCmd();
+    }
   });
 
   sliceToggleBtn.addEventListener('click', () => {
@@ -1643,6 +1790,14 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
           command: scafBtn.dataset.command,
         });
       }
+      return;
+    }
+    const termBtn = e.target.closest('[data-term-action]');
+    if (termBtn) {
+      const action = termBtn.dataset.termAction;
+      const cmdId = termBtn.dataset.cmdId;
+      if (action === 'accept') vscode.postMessage({ type: 'acceptTerminalCommand', cmdId });
+      if (action === 'decline') vscode.postMessage({ type: 'declineTerminalCommand', cmdId });
       return;
     }
     const saveBtn = e.target.closest('[data-save-req]');
@@ -1954,8 +2109,42 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         }
       }
 
+      if (r.terminalProposals && r.terminalProposals.length) {
+        bodyHtml += r.terminalProposals.map(renderTerminalCardHtml).join('');
+      }
+
       card.innerHTML = telemetryHtml + bodyHtml;
       thread.scrollTop = thread.scrollHeight;
+      return;
+    }
+
+    if (msg.type === 'terminalCommandStaged') {
+      const tp = msg.proposal;
+      if (!tp) return;
+      if (emptyState) emptyState.style.display = 'none';
+      const card = document.createElement('div');
+      card.className = 'msg ai';
+      card.innerHTML =
+        '<div class="telemetry-row"><span class="badge slice">TERMINAL GATE</span></div>' +
+        renderTerminalCardHtml(tp);
+      thread.appendChild(card);
+      thread.scrollTop = thread.scrollHeight;
+      return;
+    }
+
+    if (msg.type === 'terminalCommandResolved') {
+      const box = document.getElementById('term-card-' + msg.cmdId);
+      if (box) {
+        const st = box.querySelector('.term-status');
+        const btns = box.querySelector('.term-btns');
+        if (msg.status === 'accepted') {
+          if (st) { st.textContent = 'Accepted & ran in terminal'; st.style.color = 'var(--ok)'; }
+          if (btns) btns.style.display = 'none';
+        } else {
+          if (st) { st.textContent = 'Declined (not executed)'; st.style.color = 'var(--muted)'; }
+          if (btns) btns.style.display = 'none';
+        }
+      }
       return;
     }
 
