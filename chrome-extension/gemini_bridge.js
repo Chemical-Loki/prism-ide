@@ -362,6 +362,35 @@ async function injectAndWaitForGemini(promptText, targetModel, complexityTier) {
   throw new Error("Timed out waiting for Gemini response.");
 }
 
+async function openNewGeminiChat() {
+  const selectors = [
+    'button[aria-label*="New chat" i]',
+    'a[aria-label*="New chat" i]',
+    '[data-test-id="new-chat-button"]',
+    'button[mattooltip*="New chat" i]',
+    '[role="button"][aria-label*="New chat" i]',
+  ];
+  for (const sel of selectors) {
+    const el = document.querySelector(sel);
+    if (el && !el.hasAttribute("disabled") && el.getAttribute("aria-disabled") !== "true") {
+      el.click();
+      modelsReported = false;
+      console.log("[PrismIDE] Opened new Gemini chat for switched workspace.");
+      await new Promise((r) => setTimeout(r, 300));
+      return;
+    }
+  }
+
+  // Fallback: navigate to clean /app (or /u/N/app) if sidebar New Chat button is hidden
+  const match = window.location.pathname.match(/^(\/u\/\d+)?\/app/);
+  const basePath = match ? `${match[1] || ""}/app` : "/app";
+  const targetUrl = `${window.location.origin}${basePath}`;
+  if (window.location.href !== targetUrl) {
+    console.log("[PrismIDE] Navigating to new Gemini chat:", targetUrl);
+    window.location.href = targetUrl;
+  }
+}
+
 async function pollLoop() {
   if (isBusy) return;
   let activeJobId = null;
@@ -377,6 +406,9 @@ async function pollLoop() {
     }
 
     const data = await res.json();
+    if (data.new_chat) {
+      await openNewGeminiChat();
+    }
     if (!data.has_job || !data.job) return;
 
     isBusy = true;

@@ -367,6 +367,18 @@ def test_traceback_isolates_cache_lookup(isolated_client):
     assert q_err["cache"]["cache_hit"] is False
 
 
+def test_bridge_new_chat_signal_pops_once(isolated_client):
+    res = isolated_client.post("/bridge/new-chat")
+    assert res.status_code == 200
+    assert res.json()["pending"] >= 1
+
+    poll1 = isolated_client.get("/dispatch/next").json()
+    assert poll1["new_chat"] is True
+
+    poll2 = isolated_client.get("/dispatch/next").json()
+    assert poll2["new_chat"] is False
+
+
 def test_dynamic_model_selection_complexity_and_safety(monkeypatch):
     monkeypatch.setattr(
         main,

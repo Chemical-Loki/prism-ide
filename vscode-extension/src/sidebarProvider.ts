@@ -22,6 +22,7 @@ import {
   setProviderMode,
   startModelPull,
   startOllamaSetup,
+  triggerBridgeNewChat,
   uninstallOllamaRuntime,
 } from './prismClient';
 import {
@@ -44,6 +45,7 @@ import { PrismStatusBar } from './statusBar';
 const SECRET_API_KEY = 'prismide.apiKey';
 const STATE_API_PROVIDER = 'prismide.apiProvider';
 const STATE_API_LABEL = 'prismide.apiLabel';
+const STATE_LAST_WORKSPACE = 'prismide.lastWorkspacePath';
 
 export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.Disposable {
   public static readonly viewType = 'prismide.chatView';
@@ -70,8 +72,31 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         if (e.affectsConfiguration('prismide')) {
           void this.refreshStatusAndContext();
         }
+      }),
+      vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        void this.handleWorkspaceChange(true);
       })
     );
+  }
+
+  private async handleWorkspaceChange(forceReset = false): Promise<void> {
+    const currentFolder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+    const lastFolder = this.extensionContext.globalState.get<string>(STATE_LAST_WORKSPACE) || '';
+    const switched = Boolean(currentFolder && lastFolder && currentFolder !== lastFolder);
+
+    if (currentFolder && currentFolder !== lastFolder) {
+      await this.extensionContext.globalState.update(STATE_LAST_WORKSPACE, currentFolder);
+    }
+
+    if (forceReset || switched) {
+      this.proposalCacheMeta.clear();
+      this.post({
+        type: 'resetChat',
+        workspaceName: currentFolder ? path.basename(currentFolder) : '',
+      });
+      await triggerBridgeNewChat(getBackendUrl());
+      await this.refreshStatusAndContext();
+    }
   }
 
   public dispose(): void {
@@ -238,6 +263,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
 
     switch (msg.type) {
       case 'ready': {
+        await this.handleWorkspaceChange(false);
         await this.refreshStatusAndContext();
         break;
       }
@@ -1774,13 +1800,15 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     vscode.postMessage({ type: 'clearCache', includeLedger: true });
   });
 
-  clearThreadBtn.addEventListener('click', () => {
+  function resetChatThread() {
     thread.innerHTML = '';
     if (emptyState) {
       emptyState.style.display = 'block';
       thread.appendChild(emptyState);
     }
-  });
+  }
+
+  clearThreadBtn.addEventListener('click', resetChatThread);
 
   thread.addEventListener('click', (e) => {
     const starter = e.target.closest('.starter-btn');
@@ -1865,6 +1893,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     if (msg.type === 'focusComposer') {
       if (msg.mode) setMode(msg.mode);
       promptInput.focus();
+      return;
+    }
+
+    if (msg.type === 'resetChat') {
+      resetChatThread();
       return;
     }
 

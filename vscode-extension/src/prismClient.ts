@@ -410,6 +410,15 @@ export async function invalidateBackendCacheEntry(
   }
 }
 
+export async function triggerBridgeNewChat(backendUrl: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${backendUrl}/bridge/new-chat`, { method: 'POST' });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export async function fetchModelsOverview(backendUrl: string, quant = 'q4_K_M'): Promise<any | null> {
   try {
     const res = await fetch(`${backendUrl}/models/overview?quant=${encodeURIComponent(quant)}`);

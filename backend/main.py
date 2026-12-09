@@ -50,6 +50,7 @@ cache = SemanticPromptCache()
 PENDING_JOBS: dict[str, dict] = {}
 COMPLETED_JOBS: dict[str, dict] = {}
 AVAILABLE_GEMINI_MODELS: list[dict] = []
+PENDING_NEW_CHAT_REQUESTS = 0
 
 EXT_TO_LANG: dict[str, str] = {
     ".py": "python",
@@ -323,6 +324,13 @@ def register_bridge_capabilities(payload: BridgeCapabilitiesPayload):
     global AVAILABLE_GEMINI_MODELS
     AVAILABLE_GEMINI_MODELS = payload.models
     return {"status": "registered", "count": len(AVAILABLE_GEMINI_MODELS)}
+
+
+@app.post("/bridge/new-chat", operation_id="request_bridge_new_chat")
+def request_bridge_new_chat():
+    global PENDING_NEW_CHAT_REQUESTS
+    PENDING_NEW_CHAT_REQUESTS += 1
+    return {"status": "queued", "pending": PENDING_NEW_CHAT_REQUESTS}
 
 
 @app.post("/slice", operation_id="slice_code")
@@ -844,11 +852,17 @@ def enqueue_dispatch_job(req: DispatchRequest):
 
 @app.get("/dispatch/next", operation_id="poll_next_job")
 def poll_next_job():
+    global PENDING_NEW_CHAT_REQUESTS
+    new_chat = False
+    if PENDING_NEW_CHAT_REQUESTS > 0:
+        PENDING_NEW_CHAT_REQUESTS -= 1
+        new_chat = True
+
     for job_id in list(PENDING_JOBS.keys()):
         job = PENDING_JOBS.pop(job_id)
         COMPLETED_JOBS[job_id] = {**job, "status": "in_progress"}
-        return {"has_job": True, "job": job}
-    return {"has_job": False, "job": None}
+        return {"has_job": True, "job": job, "new_chat": new_chat}
+    return {"has_job": False, "job": None, "new_chat": new_chat}
 
 
 @app.post("/dispatch/result", operation_id="submit_job_result")
