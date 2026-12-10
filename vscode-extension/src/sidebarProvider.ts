@@ -673,7 +673,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
             details: {
               exitCode: termRes.exitCode,
               cwd: termRes.cwd,
-              output: termRes.combinedOutput.slice(0, 1500),
+              output: termRes.combinedOutput.slice(-1500),
               urls: termRes.urls,
             },
           });

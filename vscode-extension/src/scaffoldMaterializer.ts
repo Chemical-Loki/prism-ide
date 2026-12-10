@@ -157,8 +157,8 @@ function ensureShellIntegrationListener(): void {
           try {
             for await (const chunk of execObj.read()) {
               buf += String(chunk);
-              if (buf.length > 12000) {
-                break;
+              if (buf.length > 24000) {
+                buf = buf.slice(-12000);
               }
             }
           } catch {
@@ -205,13 +205,19 @@ function ensureShellIntegrationListener(): void {
       if (!output && execObj && typeof execObj.read === 'function') {
         for await (const chunk of execObj.read()) {
           output += String(chunk);
-          if (output.length > 12000) break;
+          if (output.length > 24000) {
+            output = output.slice(-12000);
+          }
         }
       }
     } catch {
       // ignore shell read failures
     }
-    const cleanOut = output.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim();
+    const cleanOut = output
+      .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '')
+      .trim()
+      .slice(-12000);
     const cmdText = meta.command || String(event.execution?.commandLine?.value || '');
     const urls = extractLocalhostUrls(`${cmdText}\n${cleanOut}`);
     const result: TerminalExecutionResult = {
