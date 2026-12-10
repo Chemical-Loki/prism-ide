@@ -38,7 +38,9 @@ import {
   declineStagedScaffold,
   declineTerminalCommand,
   extractLocalhostUrls,
+  parseGitRepoUrl,
   PendingTerminalCommand,
+  stageGitCloneCommand,
   stageScaffoldFiles,
   stageTerminalCommand,
 } from './scaffoldMaterializer';
@@ -594,9 +596,28 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       }
       case 'stageManualTerminalCommand': {
         const cmd = String(msg.command || '');
-        const stagedCmd = stageTerminalCommand(cmd, 'PrismIDE Terminal');
+        const stagedCmd = stageTerminalCommand(cmd, 'PrismIDE');
         if (stagedCmd) {
           this.post({ type: 'terminalCommandStaged', proposal: stagedCmd });
+        }
+        break;
+      }
+      case 'stageGitClone': {
+        const repoUrl = String(msg.repoUrl || '');
+        const stagedClone = await stageGitCloneCommand(repoUrl);
+        if (stagedClone) {
+          this.post({ type: 'terminalCommandStaged', proposal: stagedClone });
+        }
+        break;
+      }
+      case 'openWorkspaceFolder': {
+        const folderPath = String(msg.folderPath || '').trim();
+        if (folderPath) {
+          await vscode.commands.executeCommand(
+            'vscode.openFolder',
+            vscode.Uri.file(folderPath),
+            { forceNewWindow: false }
+          );
         }
         break;
       }
@@ -645,6 +666,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
           command: resolved?.command || '',
           urls: resolved?.urls || [],
           isServer: Boolean(resolved?.isServer),
+          cloneTargetDir: resolved?.cloneTargetDir || '',
         });
         break;
       }
@@ -700,6 +722,39 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     }
 
     const requestId = String(msg.requestId || Date.now());
+    const parsedGit = !forcedMode ? parseGitRepoUrl(promptText) : null;
+    const isGitCloneIntent = Boolean(
+      parsedGit &&
+        (promptText === parsedGit.repoUrl ||
+          /\b(clone|import|copy|setup|download|install|open|pull|fetch)\b/i.test(promptText))
+    );
+    if (isGitCloneIntent && parsedGit) {
+      const stagedClone = await stageGitCloneCommand(promptText);
+      if (!stagedClone) {
+        this.post({ type: 'taskCancelled', requestId });
+        return;
+      }
+      this.post({
+        type: 'taskCompleted',
+        requestId,
+        result: {
+          taskType: 'general',
+          aiResponse: `Ready to clone **${parsedGit.repoName}** into \`${stagedClone.cloneTargetDir}\` and set up a Python \`venv\` + \`requirements.txt\` if present.`,
+          cacheHit: false,
+          latencyMs: 1,
+          provider: 'git_import',
+          targetModel: 'git + venv',
+          rawTokens: 0,
+          slicedTokens: 0,
+          tokensSaved: 0,
+          reductionPct: 0,
+          isScaffold: false,
+          terminalProposals: [stagedClone],
+        },
+      });
+      return;
+    }
+
     const activeMode = getProviderMode();
     if (activeMode === 'ollama_local') {
       const ready = await this.ensureOllamaReady();
@@ -1557,8 +1612,13 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       <button class="pill-btn" data-mode="explain">Explain</button>
       <button class="pill-btn" data-mode="write_tests">Tests</button>
       <button class="pill-btn" data-mode="scaffold">Scaffold</button>
-      <button id="cmdToggleBtn" class="pill-btn" style="margin-left:auto;">+ Terminal</button>
+      <button id="gitToggleBtn" class="pill-btn" style="margin-left:auto;">+ Git Repo</button>
+      <button id="cmdToggleBtn" class="pill-btn">+ Terminal</button>
       <button id="tbToggleBtn" class="pill-btn">+ Traceback</button>
+    </div>
+    <div id="gitBar" class="key-row" style="display:none;">
+      <input id="gitUrlInput" class="text-input" type="text" placeholder="Paste Git repo URL (clones + creates venv & installs requirements.txt)..." />
+      <button id="stageGitBtn" class="pill-btn">Clone</button>
     </div>
     <div id="terminalBar" class="key-row" style="display:none;">
       <input id="terminalCmdInput" class="text-input" type="text" placeholder="Run command in terminal (prompts Accept / Decline)..." />
@@ -1609,6 +1669,10 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   const terminalBar = document.getElementById('terminalBar');
   const terminalCmdInput = document.getElementById('terminalCmdInput');
   const stageTerminalBtn = document.getElementById('stageTerminalBtn');
+  const gitToggleBtn = document.getElementById('gitToggleBtn');
+  const gitBar = document.getElementById('gitBar');
+  const gitUrlInput = document.getElementById('gitUrlInput');
+  const stageGitBtn = document.getElementById('stageGitBtn');
   const sendBtn = document.getElementById('sendBtn');
   const stopBtn = document.getElementById('stopBtn');
 
@@ -1833,6 +1897,28 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     }
   });
 
+  function submitGitClone() {
+    const repoUrl = gitUrlInput.value.trim();
+    if (!repoUrl) return;
+    gitUrlInput.value = '';
+    vscode.postMessage({ type: 'stageGitClone', repoUrl });
+  }
+
+  gitToggleBtn.addEventListener('click', () => {
+    const isOpen = gitBar.style.display === 'flex';
+    gitBar.style.display = isOpen ? 'none' : 'flex';
+    gitToggleBtn.classList.toggle('active', !isOpen);
+    if (!isOpen) gitUrlInput.focus();
+  });
+
+  stageGitBtn.addEventListener('click', submitGitClone);
+  gitUrlInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitGitClone();
+    }
+  });
+
   sliceToggleBtn.addEventListener('click', () => {
     vscode.postMessage({ type: 'toggleFullFile', value: !useFullFile });
   });
@@ -1997,6 +2083,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     const openUrlBtn = e.target.closest('[data-open-url]');
     if (openUrlBtn) {
       vscode.postMessage({ type: 'openExternalUrl', url: openUrlBtn.dataset.openUrl });
+      return;
+    }
+    const openFolderBtn = e.target.closest('[data-open-folder]');
+    if (openFolderBtn) {
+      vscode.postMessage({ type: 'openWorkspaceFolder', folderPath: openFolderBtn.dataset.openFolder });
       return;
     }
     const diffBtn = e.target.closest('[data-diff-action]');
@@ -2429,6 +2520,13 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
             isTerminalRunning = true;
             syncComposerLock();
             if (st) { st.textContent = 'Running in new terminal...'; st.style.color = 'var(--info)'; }
+          }
+          if (msg.cloneTargetDir) {
+            const openRow = document.createElement('div');
+            openRow.className = 'file-chips';
+            openRow.style.marginTop = '6px';
+            openRow.innerHTML = '<button class="file-chip" style="color:var(--ok);border-color:rgba(52,211,153,0.45);" data-open-folder="' + esc(msg.cloneTargetDir) + '">Open Cloned Folder</button>';
+            box.appendChild(openRow);
           }
           if (btns) btns.style.display = 'none';
         } else {

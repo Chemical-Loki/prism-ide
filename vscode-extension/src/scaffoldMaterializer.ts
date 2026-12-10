@@ -21,6 +21,7 @@ export interface PendingTerminalCommand {
   status: 'pending' | 'accepted' | 'declined';
   urls?: string[];
   isServer?: boolean;
+  cloneTargetDir?: string;
 }
 
 export interface TerminalExecutionResult {
@@ -252,6 +253,72 @@ export function acceptTerminalCommand(
         });
       }
     }, 4500);
+  }
+  return entry;
+}
+
+export function parseGitRepoUrl(text: string): { repoUrl: string; repoName: string } | null {
+  const sshMatch = text.match(/\bgit@[^\s:]+:[^\s]+\.git\b/i);
+  const httpsMatch = text.match(
+    /\bhttps?:\/\/(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?\b|\bhttps?:\/\/[^\s<>"']+\.git\b/i
+  );
+  const repoUrl = (sshMatch?.[0] || httpsMatch?.[0] || '').replace(/[),.;'"]+$/, '');
+  if (!repoUrl) {
+    return null;
+  }
+  const tail = repoUrl.split(/[/:]/).pop() || 'cloned-repo';
+  const repoName = tail.replace(/\.git$/i, '').replace(/[^A-Za-z0-9_.-]/g, '_') || 'cloned-repo';
+  return { repoUrl, repoName };
+}
+
+async function pickUniqueCloneDir(parentDir: string, repoName: string): Promise<string> {
+  for (let i = 0; i < 50; i += 1) {
+    const candidateName = i === 0 ? repoName : `${repoName}_${i}`;
+    const candPath = path.join(parentDir, candidateName);
+    try {
+      await vscode.workspace.fs.stat(vscode.Uri.file(candPath));
+    } catch {
+      return candPath;
+    }
+  }
+  return path.join(parentDir, `${repoName}_${Date.now()}`);
+}
+
+export async function stageGitCloneCommand(rawInput: string): Promise<PendingTerminalCommand | null> {
+  const parsed = parseGitRepoUrl(rawInput);
+  if (!parsed) {
+    vscode.window.showWarningMessage(
+      'PrismIDE: Paste a valid Git repository URL (e.g. https://github.com/user/repo).'
+    );
+    return null;
+  }
+
+  let parentDir = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+  if (!parentDir) {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFolders: true,
+      canSelectFiles: false,
+      canSelectMany: false,
+      openLabel: 'Clone Repository Into Folder',
+    });
+    parentDir = picked?.[0]?.fsPath;
+  }
+  if (!parentDir) {
+    return null;
+  }
+
+  const targetDir = await pickUniqueCloneDir(parentDir, parsed.repoName);
+  const safeUrl = parsed.repoUrl.replace(/"/g, '\\"');
+  const safeDir = targetDir.replace(/"/g, '\\"');
+
+  const cmd =
+    process.platform === 'win32'
+      ? `git clone "${safeUrl}" "${safeDir}" && cd /d "${safeDir}" && python -c "import os,subprocess,sys; req='requirements.txt'; os.path.isfile(req) and (subprocess.check_call([sys.executable,'-m','venv','venv']), subprocess.check_call([r'venv\\Scripts\\pip','install','-r',req]))"`
+      : `git clone "${safeUrl}" "${safeDir}" && cd "${safeDir}" && if [ -f requirements.txt ]; then if command -v python3 >/dev/null 2>&1; then python3 -m venv venv && ./venv/bin/pip install -r requirements.txt; elif command -v python >/dev/null 2>&1; then python -m venv venv && ./venv/bin/pip install -r requirements.txt; else echo "Python not found; skipped venv setup"; fi; else echo "No requirements.txt found; clone complete"; fi`;
+
+  const entry = stageTerminalCommand(cmd, `Git Clone: ${parsed.repoName}`);
+  if (entry) {
+    entry.cloneTargetDir = targetDir;
   }
   return entry;
 }
