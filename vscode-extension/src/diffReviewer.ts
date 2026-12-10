@@ -68,18 +68,18 @@ function looksLikeShellCommandBlock(code: string): boolean {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0 && !l.startsWith('#'));
-  if (lines.length === 0 || lines.length > 8) {
+  if (lines.length === 0 || lines.length > 12) {
     return false;
   }
   const cliLineRe =
-    /^(?:\$\s+|>\s+)?(?:python3?|py|pytest|pip3?|npm|npx|yarn|pnpm|node|uvicorn|flask|go\s+run|cargo\s+run|javac?|gcc|g\+\+|make|git|cd|ls|bash|sh)\b/;
+    /^(?:\$\s+|>\s+)?(?:python3?|py|pytest|pip3?|uv|poetry|conda|npm|npx|yarn|pnpm|bun|node|uvicorn|flask|go\s+run|cargo\s+run|javac?|gcc|g\+\+|make|git|cd|ls|mkdir|rm|cp|mv|touch|chmod|curl|wget|docker|echo|printf|source|\.\s+[^\s]+|export|unset|bash|sh|\.\\[^\s]+(?:Activate\.ps1|activate(?:\.bat)?))\b/i;
   return lines.every((l) => cliLineRe.test(l));
 }
 
 function extractCodeBlock(aiResponse: string): ExtractedCodeBlock | null {
   const cleanedResponse = aiResponse
     .replace(
-      /(?:<{1,3}PRISM_(?:CMD|TERMINAL)>{1,3}|(?:^|\n)>{2,3})[\s\S]*?<{1,3}END_PRISM_(?:CMD|TERMINAL)>{1,3}/g,
+      /(?:<{1,3}PRISM_(?:CMD|TERMINAL)>{1,3}|(?:^|\n)>{2,3})[\s\S]*?(?:<{1,3}END_PRISM_(?:CMD|TERMINAL)>{1,3}|$)/g,
       ''
     )
     .trim();
