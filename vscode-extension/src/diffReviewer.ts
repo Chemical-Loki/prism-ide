@@ -166,7 +166,49 @@ function applyUnifiedDiff(originalText: string, diffText: string): string | null
 
   let offset = 0;
   for (const hunk of hunks) {
+    const expectedOld = hunk.lines
+      .filter((hl) => !hl.startsWith('+'))
+      .map((hl) => (hl.startsWith(' ') || hl.startsWith('-') ? hl.slice(1) : hl));
+
+    const matchesAt = (pos: number): boolean => {
+      if (pos < 0 || pos + expectedOld.length > lines.length) {
+        return false;
+      }
+      for (let i = 0; i < expectedOld.length; i += 1) {
+        if (lines[pos + i].trim() !== expectedOld[i].trim()) {
+          return false;
+        }
+      }
+      return true;
+    };
+
     let idx = Math.max(0, hunk.oldStart - 1 + offset);
+    if (expectedOld.length > 0 && !matchesAt(idx)) {
+      let foundIdx = -1;
+      for (let delta = 1; delta <= lines.length; delta += 1) {
+        if (matchesAt(idx + delta)) {
+          foundIdx = idx + delta;
+          break;
+        }
+        if (matchesAt(idx - delta)) {
+          foundIdx = idx - delta;
+          break;
+        }
+      }
+      if (foundIdx === -1) {
+        return null;
+      }
+      idx = foundIdx;
+    } else if (expectedOld.length === 0) {
+      const beforeText = lines.slice(0, idx).join('\n');
+      const openStyles = (beforeText.match(/<style\b/gi) || []).length;
+      const closeStyles = (beforeText.match(/<\/style>/gi) || []).length;
+      const addedText = hunk.lines.filter((l) => l.startsWith('+')).join('\n');
+      if (openStyles > closeStyles && /<(?:script|\/style)\b/i.test(addedText)) {
+        return null;
+      }
+    }
+
     const outChunk: string[] = [];
     let consumed = 0;
 
@@ -355,6 +397,19 @@ function buildProposedDocumentText(
           : null;
 
     if (wrappedBlock) {
+      const fnMatch = wrappedBlock.match(/\bfunction\s+([A-Za-z_]\w*)/);
+      if (fnMatch) {
+        const scriptRe = /<script\b[^>]*>[\s\S]*?<\/script>/gi;
+        for (const sm of originalText.matchAll(scriptRe)) {
+          if (new RegExp(`\\bfunction\\s+${escapeRegExp(fnMatch[1])}\\b`).test(sm[0]) && sm.index !== undefined) {
+            return (
+              originalText.slice(0, sm.index) +
+              wrappedBlock +
+              originalText.slice(sm.index + sm[0].length)
+            );
+          }
+        }
+      }
       if (/<\/body>/i.test(originalText)) {
         return originalText.replace(/<\/body>/i, `${wrappedBlock}\n</body>`);
       }

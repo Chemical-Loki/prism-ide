@@ -252,6 +252,34 @@ def _line_window_fallback(
     }
 
 
+def _slice_html_document(code: str, raw_tokens: int, max_output_tokens: int = 1600) -> dict:
+    """Preserves HTML body and script blocks while compacting oversized inline <style> blocks."""
+    def _compact_style(match: re.Match) -> str:
+        body = match.group(2)
+        style_lines = body.splitlines()
+        if len(style_lines) <= 12:
+            return match.group(0)
+        return f"{match.group(1)}\n/* ... {len(style_lines)} CSS lines omitted ... */\n{match.group(3)}"
+
+    compacted = re.sub(
+        r"(<style\b[^>]*>)([\s\S]*?)(</style>)",
+        _compact_style,
+        code,
+        flags=re.IGNORECASE,
+    )
+    sliced_code, sliced_tokens = _truncate_to_token_budget(compacted, max_output_tokens)
+    return {
+        "mode": "html_structure",
+        "target_symbol": "FILE_SCOPE",
+        "effective_line": None,
+        "raw_tokens": raw_tokens,
+        "sliced_tokens": sliced_tokens,
+        "tokens_saved": max(0, raw_tokens - sliced_tokens),
+        "reduction_pct": _calc_reduction(raw_tokens, sliced_tokens),
+        "sliced_code": sliced_code,
+    }
+
+
 def _slice_file_skeleton(
     lines: list[str],
     lang: str,
@@ -436,6 +464,8 @@ def slice_code_context(
     effective_line = error_line if (error_line and error_line > 0) else line
 
     if effective_line is None or effective_line <= 0:
+        if lang == "html":
+            return _slice_html_document(code, raw_tokens)
         return _slice_file_skeleton(lines, lang, raw_tokens, code_bytes, tree)
 
     ts_res = _slice_treesitter(
@@ -450,7 +480,14 @@ def slice_code_context(
         base_dir=base_dir,
     )
     if ts_res:
+        if lang == "html" and re.search(r"<style\b[^>]*>[\s\S]{300,}</style>", code, re.IGNORECASE):
+            html_res = _slice_html_document(code, raw_tokens)
+            html_res["mode"] = ts_res["mode"]
+            return html_res
         return ts_res
+
+    if lang == "html":
+        return _slice_html_document(code, raw_tokens)
 
     return _line_window_fallback(lines, effective_line, raw_tokens)
 

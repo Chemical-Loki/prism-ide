@@ -377,3 +377,20 @@ def test_edit_format_guard_included_for_html_feature_additions():
         task_type="general",
     )
     assert "[EDIT FORMAT]" in assembled["assembled_prompt"]
+
+
+def test_html_slicing_preserves_body_and_script_while_compacting_style():
+    from ast_slicer import slice_code_context
+
+    big_css = "\n".join(f".cls_{i} {{ margin: {i}px; padding: {i}px; }}" for i in range(120))
+    html = (
+        "<!DOCTYPE html>\n<html>\n<head>\n<style>\n"
+        f"{big_css}\n"
+        "</style>\n</head>\n<body>\n<div id='chatBox'></div>\n"
+        "<script>\nconst chatHistory = [];\nfunction sendQuery() {}\n</script>\n</body>\n</html>"
+    )
+    res = slice_code_context(code=html, line=15, filename="templates/index.html", min_slice_tokens=300)
+    assert "html" in res["mode"]
+    assert "<div id='chatBox'></div>" in res["sliced_code"]
+    assert "const chatHistory = [];" in res["sliced_code"]
+    assert "CSS lines omitted" in res["sliced_code"]
