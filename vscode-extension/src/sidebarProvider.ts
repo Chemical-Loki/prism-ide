@@ -723,34 +723,46 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
 
     const requestId = String(msg.requestId || Date.now());
     const parsedGit = !forcedMode ? parseGitRepoUrl(promptText) : null;
+    const normalizedPrompt = promptText.replace(/\/+$/, '');
     const isGitCloneIntent = Boolean(
       parsedGit &&
-        (promptText === parsedGit.repoUrl ||
+        (normalizedPrompt === parsedGit.repoUrl ||
           /\b(clone|import|copy|setup|download|install|open|pull|fetch)\b/i.test(promptText))
     );
     if (isGitCloneIntent && parsedGit) {
+      await this.appendChatHistory({
+        kind: 'user',
+        mode: forcedMode || 'auto',
+        text: promptText,
+      });
       const stagedClone = await stageGitCloneCommand(promptText);
       if (!stagedClone) {
+        await this.appendChatHistory({ kind: 'cancelled' });
         this.post({ type: 'taskCancelled', requestId });
         return;
       }
+      const cloneResult = {
+        taskType: 'general',
+        aiResponse: `Ready to clone **${parsedGit.repoName}** into \`${stagedClone.cloneTargetDir}\` and create a Python \`venv\` + install \`requirements.txt\` if found.`,
+        cacheHit: false,
+        latencyMs: 1,
+        provider: 'git_import',
+        targetModel: 'git + venv',
+        rawTokens: 0,
+        slicedTokens: 0,
+        tokensSaved: 0,
+        reductionPct: 0,
+        isScaffold: false,
+        terminalProposals: [stagedClone],
+      };
+      await this.appendChatHistory({
+        kind: 'assistant',
+        result: { ...cloneResult, terminalProposals: [] },
+      });
       this.post({
         type: 'taskCompleted',
         requestId,
-        result: {
-          taskType: 'general',
-          aiResponse: `Ready to clone **${parsedGit.repoName}** into \`${stagedClone.cloneTargetDir}\` and set up a Python \`venv\` + \`requirements.txt\` if present.`,
-          cacheHit: false,
-          latencyMs: 1,
-          provider: 'git_import',
-          targetModel: 'git + venv',
-          rawTokens: 0,
-          slicedTokens: 0,
-          tokensSaved: 0,
-          reductionPct: 0,
-          isScaffold: false,
-          terminalProposals: [stagedClone],
-        },
+        result: cloneResult,
       });
       return;
     }
@@ -1801,6 +1813,8 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     const locked = isSending || isTerminalRunning;
     sendBtn.disabled = locked;
     promptInput.disabled = locked;
+    stageTerminalBtn.disabled = locked;
+    stageGitBtn.disabled = locked;
     promptInput.placeholder = isSending
       ? 'Generating response...'
       : isTerminalRunning

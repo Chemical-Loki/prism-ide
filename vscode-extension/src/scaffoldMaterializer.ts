@@ -313,8 +313,8 @@ export async function stageGitCloneCommand(rawInput: string): Promise<PendingTer
 
   const cmd =
     process.platform === 'win32'
-      ? `git clone "${safeUrl}" "${safeDir}" && cd /d "${safeDir}" && python -c "import os,subprocess,sys; req='requirements.txt'; os.path.isfile(req) and (subprocess.check_call([sys.executable,'-m','venv','venv']), subprocess.check_call([r'venv\\Scripts\\pip','install','-r',req]))"`
-      : `git clone "${safeUrl}" "${safeDir}" && cd "${safeDir}" && if [ -f requirements.txt ]; then if command -v python3 >/dev/null 2>&1; then python3 -m venv venv && ./venv/bin/pip install -r requirements.txt; elif command -v python >/dev/null 2>&1; then python -m venv venv && ./venv/bin/pip install -r requirements.txt; else echo "Python not found; skipped venv setup"; fi; else echo "No requirements.txt found; clone complete"; fi`;
+      ? `git clone "${safeUrl}" "${safeDir}" && cd /d "${safeDir}" && python -c "import os,glob,subprocess,sys; reqs=[p for p in ['requirements.txt']+glob.glob('*/requirements.txt') if os.path.isfile(p)]; reqs and (subprocess.check_call([sys.executable,'-m','venv','venv']), subprocess.check_call([r'venv\\Scripts\\pip','install','-r',reqs[0]]))"`
+      : `git clone "${safeUrl}" "${safeDir}" && cd "${safeDir}" && REQ_FILE=$(if [ -f requirements.txt ]; then echo requirements.txt; else find . -maxdepth 2 -name requirements.txt -print -quit; fi) && if [ -n "$REQ_FILE" ]; then if command -v python3 >/dev/null 2>&1; then python3 -m venv venv && ./venv/bin/pip install -r "$REQ_FILE"; elif command -v python >/dev/null 2>&1; then python -m venv venv && ./venv/bin/pip install -r "$REQ_FILE"; else echo "Python not found; skipped venv setup"; fi; else echo "No requirements.txt found; clone complete"; fi`;
 
   const entry = stageTerminalCommand(cmd, `Git Clone: ${parsed.repoName}`);
   if (entry) {
