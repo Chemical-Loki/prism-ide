@@ -465,7 +465,12 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         break;
       }
       case 'saveApiKey': {
-        const rawKey = String(msg.apiKey || '').trim();
+        let rawKey = String(msg.apiKey || '').trim();
+        const eqIdx = rawKey.indexOf('=');
+        if (eqIdx > 0 && /^[A-Z0-9_]+$/.test(rawKey.slice(0, eqIdx).trim())) {
+          rawKey = rawKey.slice(eqIdx + 1).trim();
+        }
+        rawKey = rawKey.replace(/^['"]|['"]$/g, '').trim();
         const detected = await detectApiKey(backendUrl, rawKey);
         if (!detected?.valid || !detected?.provider) {
           this.post({

@@ -693,11 +693,22 @@ def delete_ollama_model(model_name: str) -> dict[str, Any]:
     return {"status": "deleted", "model": clean_name}
 
 
+def _normalize_api_key(raw_key: str) -> str:
+    key = (raw_key or "").strip()
+    if "=" in key:
+        lhs = key.split("=", 1)[0].strip()
+        if lhs.isidentifier() and lhs.isupper():
+            key = key.split("=", 1)[1].strip()
+    if len(key) >= 2 and ((key[0] == '"' and key[-1] == '"') or (key[0] == "'" and key[-1] == "'")):
+        key = key[1:-1].strip()
+    return key
+
+
 def detect_api_provider(api_key: str) -> dict[str, Any]:
-    key = (api_key or "").strip()
+    key = _normalize_api_key(api_key)
     if not key:
         return {"valid": False, "provider": None, "label": "No key provided"}
-    if key.startswith("AIza") and len(key) >= 20:
+    if (key.startswith("AIza") or key.startswith("AQ.")) and len(key) >= 20:
         return {"valid": True, "provider": "gemini", "label": "Google Gemini API"}
     if key.startswith("sk-ant-") and len(key) >= 20:
         return {"valid": True, "provider": "anthropic", "label": "Anthropic Claude API"}
@@ -743,7 +754,8 @@ def _post_with_retry(url: str, **kwargs) -> httpx.Response:
 
 
 def call_direct_api(api_key: str, assembled_prompt: str, complexity_tier: str) -> tuple[str, str, str]:
-    info = detect_api_provider(api_key)
+    clean_key = _normalize_api_key(api_key)
+    info = detect_api_provider(clean_key)
     if not info["valid"] or not info["provider"]:
         raise ValueError("Invalid or unrecognized API key format.")
 
@@ -754,7 +766,7 @@ def call_direct_api(api_key: str, assembled_prompt: str, complexity_tier: str) -
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         resp = _post_with_retry(
             url,
-            params={"key": api_key.strip()},
+            headers={"x-goog-api-key": clean_key, "Content-Type": "application/json"},
             json={"contents": [{"parts": [{"text": assembled_prompt}]}]},
             timeout=90.0,
         )
@@ -771,7 +783,7 @@ def call_direct_api(api_key: str, assembled_prompt: str, complexity_tier: str) -
         resp = _post_with_retry(
             "https://api.anthropic.com/v1/messages",
             headers={
-                "x-api-key": api_key.strip(),
+                "x-api-key": clean_key,
                 "anthropic-version": "2023-06-01",
                 "content-type": "application/json",
             },
@@ -797,7 +809,7 @@ def call_direct_api(api_key: str, assembled_prompt: str, complexity_tier: str) -
     resp = _post_with_retry(
         base_url,
         headers={
-            "Authorization": f"Bearer {api_key.strip()}",
+            "Authorization": f"Bearer {clean_key}",
             "Content-Type": "application/json",
         },
         json={

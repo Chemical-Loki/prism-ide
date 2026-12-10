@@ -447,6 +447,8 @@ def test_api_key_autodetection_and_hardware_model_catalog(isolated_client):
     from model_manager import build_recommended_catalog, detect_api_provider
 
     assert detect_api_provider("AIzaSyDummyKey1234567890")["provider"] == "gemini"
+    assert detect_api_provider("AQ.Ab8RN6DummyAuthKey1234567890")["provider"] == "gemini"
+    assert detect_api_provider('GEMINI_API_KEY="AQ.Ab8RN6DummyAuthKey1234567890"')["provider"] == "gemini"
     assert detect_api_provider("sk-ant-api03-dummykey1234567890")["provider"] == "anthropic"
     assert detect_api_provider("gsk_dummykey1234567890")["provider"] == "groq"
     assert detect_api_provider("sk-proj-dummykey1234567890")["provider"] == "openai"
