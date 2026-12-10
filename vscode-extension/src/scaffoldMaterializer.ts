@@ -257,18 +257,69 @@ export function acceptTerminalCommand(
   return entry;
 }
 
-export function parseGitRepoUrl(text: string): { repoUrl: string; repoName: string } | null {
+export interface ParsedGitTarget {
+  repoUrl: string;
+  repoName: string;
+  matchedUrl: string;
+  branch?: string;
+  subPath?: string;
+  targetFolderName: string;
+}
+
+export function parseGitRepoUrl(text: string): ParsedGitTarget | null {
   const sshMatch = text.match(/\bgit@[^\s:]+:[^\s]+\.git\b/i);
-  const httpsMatch = text.match(
-    /\bhttps?:\/\/(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?\b|\bhttps?:\/\/[^\s<>"']+\.git\b/i
+  if (sshMatch?.[0]) {
+    const repoUrl = sshMatch[0].replace(/[),.;'"]+$/, '');
+    const tail = repoUrl.split(/[/:]/).pop() || 'cloned-repo';
+    const repoName = tail.replace(/\.git$/i, '').replace(/[^A-Za-z0-9_.-]/g, '_') || 'cloned-repo';
+    return {
+      repoUrl,
+      repoName,
+      matchedUrl: repoUrl,
+      targetFolderName: repoName,
+    };
+  }
+
+  const hostTreeMatch = text.match(
+    /\b(https?:\/\/(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:\.git)?(?:\/(?:-\/tree|tree|src\/branch|src)\/([^\s<>"')]+))?/i
   );
-  const repoUrl = (sshMatch?.[0] || httpsMatch?.[0] || '').replace(/[),.;'"]+$/, '');
-  if (!repoUrl) {
+  const genericMatch = !hostTreeMatch
+    ? text.match(/\bhttps?:\/\/[^\s<>"']+\.git\b/i)
+    : null;
+
+  const matchedUrl = (hostTreeMatch?.[0] || genericMatch?.[0] || '').replace(/[),.;'"]+$/, '');
+  if (!matchedUrl) {
     return null;
   }
+
+  const repoUrl = (hostTreeMatch?.[1] || matchedUrl).replace(/[),.;'"]+$/, '');
   const tail = repoUrl.split(/[/:]/).pop() || 'cloned-repo';
   const repoName = tail.replace(/\.git$/i, '').replace(/[^A-Za-z0-9_.-]/g, '_') || 'cloned-repo';
-  return { repoUrl, repoName };
+
+  let branch: string | undefined;
+  let subPath: string | undefined;
+  if (hostTreeMatch?.[2]) {
+    const cleanedTree = hostTreeMatch[2].replace(/[),.;'"]+$/, '').replace(/\/+$/, '');
+    const slashIdx = cleanedTree.indexOf('/');
+    if (slashIdx === -1) {
+      branch = cleanedTree || undefined;
+    } else {
+      branch = cleanedTree.slice(0, slashIdx) || undefined;
+      subPath = cleanedTree.slice(slashIdx + 1).replace(/^\/+|\/+$/g, '') || undefined;
+    }
+  }
+
+  const folderTail = subPath ? subPath.split('/').pop() || repoName : repoName;
+  const targetFolderName = folderTail.replace(/[^A-Za-z0-9_.-]/g, '_') || repoName;
+
+  return {
+    repoUrl,
+    repoName,
+    matchedUrl,
+    branch,
+    subPath,
+    targetFolderName,
+  };
 }
 
 async function pickUniqueCloneDir(parentDir: string, repoName: string): Promise<string> {
@@ -307,16 +358,42 @@ export async function stageGitCloneCommand(rawInput: string): Promise<PendingTer
     return null;
   }
 
-  const targetDir = await pickUniqueCloneDir(parentDir, parsed.repoName);
+  const targetDir = await pickUniqueCloneDir(parentDir, parsed.targetFolderName);
   const safeUrl = parsed.repoUrl.replace(/"/g, '\\"');
   const safeDir = targetDir.replace(/"/g, '\\"');
+  const safeBranch = parsed.branch ? parsed.branch.replace(/"/g, '\\"') : '';
+  const safeSubPath = parsed.subPath ? parsed.subPath.replace(/"/g, '\\"') : '';
 
-  const cmd =
-    process.platform === 'win32'
-      ? `git clone "${safeUrl}" "${safeDir}" && cd /d "${safeDir}" && python -c "import os,glob,subprocess,sys; reqs=[p for p in ['requirements.txt']+glob.glob('*/requirements.txt') if os.path.isfile(p)]; reqs and (subprocess.check_call([sys.executable,'-m','venv','venv']), subprocess.check_call([r'venv\\Scripts\\pip','install','-r',reqs[0]]))"`
-      : `git clone "${safeUrl}" "${safeDir}" && cd "${safeDir}" && REQ_FILE=$(if [ -f requirements.txt ]; then echo requirements.txt; else find . -maxdepth 2 -name requirements.txt -print -quit; fi) && if [ -n "$REQ_FILE" ]; then if command -v python3 >/dev/null 2>&1; then python3 -m venv venv && ./venv/bin/pip install -r "$REQ_FILE"; elif command -v python >/dev/null 2>&1; then python -m venv venv && ./venv/bin/pip install -r "$REQ_FILE"; else echo "Python not found; skipped venv setup"; fi; else echo "No requirements.txt found; clone complete"; fi`;
+  let cmd: string;
+  if (parsed.subPath && parsed.branch) {
+    const safeTmpDir = `${targetDir}.tmp_clone_${Date.now()}`.replace(/"/g, '\\"');
+    if (process.platform === 'win32') {
+      const pyScript = [
+        'import os,glob,shutil,subprocess,sys',
+        `tmp,dst,sub=r"${safeTmpDir}",r"${safeDir}",r"${safeSubPath}"`,
+        `src=os.path.join(tmp,sub)`,
+        `shutil.copytree(src,dst,dirs_exist_ok=True)`,
+        `shutil.rmtree(tmp,ignore_errors=True)`,
+        `os.chdir(dst)`,
+        `reqs=[p for p in ['requirements.txt']+glob.glob('*/requirements.txt') if os.path.isfile(p)]`,
+        `reqs and (subprocess.check_call([sys.executable,'-m','venv','venv']), subprocess.check_call([r'venv\\Scripts\\pip','install','-r',reqs[0]]))`,
+      ].join('; ');
+      cmd = `(git clone --depth 1 --filter=blob:none --sparse --branch "${safeBranch}" "${safeUrl}" "${safeTmpDir}" && git -C "${safeTmpDir}" sparse-checkout set "${safeSubPath}" || (if exist "${safeTmpDir}" rmdir /s /q "${safeTmpDir}" & git clone --depth 1 --branch "${safeBranch}" "${safeUrl}" "${safeTmpDir}")) && python -c "${pyScript}"`;
+    } else {
+      cmd = `TMP_CLONE="${safeTmpDir}" && (git clone --depth 1 --filter=blob:none --sparse --branch "${safeBranch}" "${safeUrl}" "$TMP_CLONE" && git -C "$TMP_CLONE" sparse-checkout set "${safeSubPath}" || (rm -rf "$TMP_CLONE" && git clone --depth 1 --branch "${safeBranch}" "${safeUrl}" "$TMP_CLONE")) && (mkdir -p "${safeDir}" && cp -R "$TMP_CLONE/${safeSubPath}/." "${safeDir}/"; STATUS=$?; rm -rf "$TMP_CLONE"; exit $STATUS) && cd "${safeDir}" && REQ_FILE=$(if [ -f requirements.txt ]; then echo requirements.txt; else find . -maxdepth 2 -name requirements.txt -print -quit; fi) && if [ -n "$REQ_FILE" ]; then if command -v python3 >/dev/null 2>&1; then python3 -m venv venv && ./venv/bin/pip install -r "$REQ_FILE"; elif command -v python >/dev/null 2>&1; then python -m venv venv && ./venv/bin/pip install -r "$REQ_FILE"; else echo "Python not found; skipped venv setup"; fi; else echo "No requirements.txt found; folder pull complete"; fi`;
+    }
+  } else {
+    const branchFlag = safeBranch ? `--branch "${safeBranch}" ` : '';
+    cmd =
+      process.platform === 'win32'
+        ? `git clone --recurse-submodules ${branchFlag}"${safeUrl}" "${safeDir}" && cd /d "${safeDir}" && python -c "import os,glob,subprocess,sys; reqs=[p for p in ['requirements.txt']+glob.glob('*/requirements.txt') if os.path.isfile(p)]; reqs and (subprocess.check_call([sys.executable,'-m','venv','venv']), subprocess.check_call([r'venv\\Scripts\\pip','install','-r',reqs[0]]))"`
+        : `git clone --recurse-submodules ${branchFlag}"${safeUrl}" "${safeDir}" && cd "${safeDir}" && REQ_FILE=$(if [ -f requirements.txt ]; then echo requirements.txt; else find . -maxdepth 2 -name requirements.txt -print -quit; fi) && if [ -n "$REQ_FILE" ]; then if command -v python3 >/dev/null 2>&1; then python3 -m venv venv && ./venv/bin/pip install -r "$REQ_FILE"; elif command -v python >/dev/null 2>&1; then python -m venv venv && ./venv/bin/pip install -r "$REQ_FILE"; else echo "Python not found; skipped venv setup"; fi; else echo "No requirements.txt found; clone complete"; fi`;
+  }
 
-  const entry = stageTerminalCommand(cmd, `Git Clone: ${parsed.repoName}`);
+  const label = parsed.subPath
+    ? `Pull Folder: ${parsed.targetFolderName}`
+    : `Git Clone: ${parsed.repoName}`;
+  const entry = stageTerminalCommand(cmd, label);
   if (entry) {
     entry.cloneTargetDir = targetDir;
   }

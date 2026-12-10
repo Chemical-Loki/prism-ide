@@ -726,7 +726,8 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     const normalizedPrompt = promptText.replace(/\/+$/, '');
     const isGitCloneIntent = Boolean(
       parsedGit &&
-        (normalizedPrompt === parsedGit.repoUrl ||
+        (normalizedPrompt === parsedGit.matchedUrl ||
+          normalizedPrompt === parsedGit.repoUrl ||
           /\b(clone|import|copy|setup|download|install|open|pull|fetch)\b/i.test(promptText))
     );
     if (isGitCloneIntent && parsedGit) {
@@ -741,9 +742,12 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         this.post({ type: 'taskCancelled', requestId });
         return;
       }
+      const actionSummary = parsedGit.subPath
+        ? `Ready to pull folder **${parsedGit.subPath}** from **${parsedGit.repoName}** into \`${stagedClone.cloneTargetDir}\` and create a Python \`venv\` + install \`requirements.txt\` if found.`
+        : `Ready to clone **${parsedGit.repoName}** (including folders & submodules) into \`${stagedClone.cloneTargetDir}\` and create a Python \`venv\` + install \`requirements.txt\` if found.`;
       const cloneResult = {
         taskType: 'general',
-        aiResponse: `Ready to clone **${parsedGit.repoName}** into \`${stagedClone.cloneTargetDir}\` and create a Python \`venv\` + install \`requirements.txt\` if found.`,
+        aiResponse: actionSummary,
         cacheHit: false,
         latencyMs: 1,
         provider: 'git_import',
