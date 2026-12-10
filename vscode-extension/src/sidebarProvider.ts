@@ -665,51 +665,62 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         const cmdId = String(msg.cmdId || '');
         const meta = this.proposalCacheMeta.get(cmdId);
         this.proposalCacheMeta.delete(cmdId);
-        const resolved = acceptTerminalCommand(cmdId, (termRes) => {
-          this.activityLogger.log({
-            stage: 'terminal',
-            status: termRes.exitCode === 0 ? 'ok' : 'error',
-            summary: `Command exited ${termRes.exitCode}: ${termRes.command}`,
-            details: {
-              exitCode: termRes.exitCode,
-              cwd: termRes.cwd,
-              output: termRes.combinedOutput.slice(-1500),
-              urls: termRes.urls,
-            },
-          });
-          this.post({
-            type: 'terminalCommandOutput',
-            cmdId,
-            command: termRes.command,
-            exitCode: termRes.exitCode,
-            output: termRes.combinedOutput,
-            urls: termRes.urls,
-          });
-          if (termRes.exitCode !== 0) {
-            if (meta) {
-              void invalidateBackendCacheEntry(
-                backendUrl,
-                meta.prompt,
-                meta.slicedCode,
-                meta.taskType
-              );
-            }
-            const autoReqId = `autofix-${Date.now()}`;
+        const resolved = acceptTerminalCommand(
+          cmdId,
+          (termRes) => {
+            this.activityLogger.log({
+              stage: 'terminal',
+              status: termRes.exitCode === 0 ? 'ok' : 'error',
+              summary: `Command exited ${termRes.exitCode}: ${termRes.command}`,
+              details: {
+                exitCode: termRes.exitCode,
+                cwd: termRes.cwd,
+                output: termRes.combinedOutput.slice(-1500),
+                urls: termRes.urls,
+              },
+            });
             this.post({
-              type: 'autoFixStarted',
-              requestId: autoReqId,
+              type: 'terminalCommandOutput',
+              cmdId,
               command: termRes.command,
               exitCode: termRes.exitCode,
+              output: termRes.combinedOutput,
+              urls: termRes.urls,
             });
-            void this.executeFromWebview({
-              requestId: autoReqId,
-              prompt: 'Fix the failing command or code.',
-              taskType: 'fix_error',
-              traceback: `Command: ${termRes.command} (exit ${termRes.exitCode})\n${termRes.combinedOutput}`,
-              forceRefresh: true,
+            if (termRes.exitCode !== 0) {
+              if (meta) {
+                void invalidateBackendCacheEntry(
+                  backendUrl,
+                  meta.prompt,
+                  meta.slicedCode,
+                  meta.taskType
+                );
+              }
+              const autoReqId = `autofix-${Date.now()}`;
+              this.post({
+                type: 'autoFixStarted',
+                requestId: autoReqId,
+                command: termRes.command,
+                exitCode: termRes.exitCode,
+              });
+              void this.executeFromWebview({
+                requestId: autoReqId,
+                prompt: 'Fix the failing command or code.',
+                taskType: 'fix_error',
+                traceback: `Command: ${termRes.command} (exit ${termRes.exitCode})\n${termRes.combinedOutput}`,
+                forceRefresh: true,
+              });
+            }
+          },
+          (bgInfo) => {
+            this.post({
+              type: 'terminalCommandBackground',
+              cmdId: bgInfo.cmdId,
+              command: bgInfo.command,
+              urls: bgInfo.urls,
             });
           }
-        });
+        );
         this.activityLogger.log({
           stage: resolved?.cloneTargetDir ? 'git' : 'terminal',
           status: resolved ? 'accepted' : 'error',
@@ -2781,6 +2792,28 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         } else {
           if (st) { st.textContent = 'Declined (not executed)'; st.style.color = 'var(--muted)'; }
           if (btns) btns.style.display = 'none';
+        }
+      }
+      return;
+    }
+
+    if (msg.type === 'terminalCommandBackground') {
+      isTerminalRunning = false;
+      syncComposerLock();
+      const box = document.getElementById('term-card-' + msg.cmdId);
+      if (box) {
+        const st = box.querySelector('.term-status');
+        if (st) {
+          st.textContent = 'Running in background (chat unlocked)';
+          st.style.color = 'var(--ok)';
+        }
+        if (msg.urls && msg.urls.length && !box.querySelector('[data-open-url]')) {
+          const urlRow = document.createElement('div');
+          urlRow.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px;margin-top:6px;';
+          urlRow.innerHTML = msg.urls.map((u) => (
+            '<button class="file-chip" style="color:var(--info);border-color:rgba(96,165,250,0.45);" data-open-url="' + esc(u) + '">Open ' + esc(u) + '</button>'
+          )).join('');
+          box.appendChild(urlRow);
         }
       }
       return;

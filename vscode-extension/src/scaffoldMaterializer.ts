@@ -47,7 +47,9 @@ const activeTerminalRuns = new Map<
     isServer: boolean;
     startedAt: number;
     execution?: any;
+    backgroundNotified?: boolean;
     onComplete?: (result: TerminalExecutionResult) => void;
+    onBackground?: (info: { cmdId: string; command: string; urls: string[] }) => void;
   }
 >();
 let shellListenerRegistered = false;
@@ -60,9 +62,10 @@ const executionStreams = new Map<any, Promise<string>>();
 export function isBackgroundServerCommand(command: string): boolean {
   const c = command.trim().toLowerCase();
   return (
-    /\b(http\.server|uvicorn|gunicorn|vite|next\s+dev|flask\s+run|manage\.py\s+runserver|nodemon|live-server|streamlit\s+run|gradio|hugo\s+server|jekyll\s+serve)\b/.test(
+    /\b(http\.server|uvicorn|gunicorn|vite|next\s+dev|flask\s+run|manage\.py\s+runserver|nodemon|live-server|streamlit\s+run|gradio|hugo\s+server|jekyll\s+serve|ngrok|cloudflared|tail\s+-f|watch\s+)\b/.test(
       c
     ) ||
+    /\b(?:python3?|py)\b[^\n]*\b(?:app|server|wsgi|asgi)\.py\b/.test(c) ||
     /\b(npm|yarn|pnpm)\s+(run\s+)?(dev|start|preview|serve)\b/.test(c) ||
     /&\s*$/.test(c)
   );
@@ -152,6 +155,7 @@ function ensureShellIntegrationListener(): void {
       }
       if (event?.execution && typeof event.execution.read === 'function') {
         const execObj = event.execution;
+        const termRef = event.terminal;
         const streamPromise = (async () => {
           let buf = '';
           try {
@@ -159,6 +163,24 @@ function ensureShellIntegrationListener(): void {
               buf += String(chunk);
               if (buf.length > 24000) {
                 buf = buf.slice(-12000);
+              }
+              const runMeta = termRef ? activeTerminalRuns.get(termRef) : undefined;
+              if (runMeta && !runMeta.backgroundNotified) {
+                const cleanChunk = buf
+                  .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
+                  .replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '');
+                if (
+                  /(?:running on https?:\/\/|uvicorn running on|serving flask app|press ctrl\+c to quit|listening on |local:\s*https?:\/\/)/i.test(
+                    cleanChunk
+                  )
+                ) {
+                  runMeta.backgroundNotified = true;
+                  runMeta.onBackground?.({
+                    cmdId: runMeta.cmdId,
+                    command: runMeta.command,
+                    urls: extractLocalhostUrls(`${runMeta.command}\n${cleanChunk}`),
+                  });
+                }
               }
             }
           } catch {
@@ -288,7 +310,8 @@ export function stageTerminalCommand(
 
 export function acceptTerminalCommand(
   cmdId: string,
-  onComplete?: (result: TerminalExecutionResult) => void
+  onComplete?: (result: TerminalExecutionResult) => void,
+  onBackground?: (info: { cmdId: string; command: string; urls: string[] }) => void
 ): PendingTerminalCommand | null {
   const entry = pendingTerminalCommands.get(cmdId);
   if (!entry || entry.status !== 'pending') {
@@ -304,14 +327,18 @@ export function acceptTerminalCommand(
     isServer: boolean;
     startedAt: number;
     execution?: any;
+    backgroundNotified?: boolean;
     onComplete?: (result: TerminalExecutionResult) => void;
+    onBackground?: (info: { cmdId: string; command: string; urls: string[] }) => void;
   } = {
     cmdId: entry.id,
     command: entry.command,
     cwd: entry.cwd,
     isServer,
     startedAt: Date.now(),
+    backgroundNotified: isServer,
     onComplete,
+    onBackground,
   };
   activeTerminalRuns.set(terminal, runMeta);
   terminal.show(true);
@@ -343,12 +370,15 @@ export function acceptTerminalCommand(
     }, 1200);
   }
 
-  // If foreground command runs in a shell without VS Code Shell Integration, avoid permanent UI lock
+  // Unlock chat automatically for long-running/infinite commands or when shell integration is absent
   if (!isServer) {
     setTimeout(() => {
       const stillPending = activeTerminalRuns.get(terminal);
+      if (!stillPending || stillPending !== runMeta) {
+        return;
+      }
       const hasShellInt = Boolean((terminal as any).shellIntegration);
-      if (stillPending && !hasShellInt) {
+      if (!hasShellInt) {
         activeTerminalRuns.delete(terminal);
         stillPending.onComplete?.({
           cmdId: entry.id,
@@ -360,6 +390,13 @@ export function acceptTerminalCommand(
           combinedOutput: '(running in terminal; shell integration not attached)',
           urls: entry.urls || [],
           timestamp: Date.now(),
+        });
+      } else if (!stillPending.backgroundNotified) {
+        stillPending.backgroundNotified = true;
+        stillPending.onBackground?.({
+          cmdId: entry.id,
+          command: entry.command,
+          urls: entry.urls || [],
         });
       }
     }, 5500);
