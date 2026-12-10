@@ -73,7 +73,13 @@ def extract_terminal_commands(raw_response: str) -> list[str]:
     for block in raw_blocks:
         block_lines: list[str] = []
         for line in block.splitlines():
-            cleaned = line.strip()
+            cleaned = (
+                line.strip()
+                .replace("\\vert{}", "|")
+                .replace("\\vert", "|")
+                .replace("\\_", "_")
+                .replace("\\&", "&")
+            )
             if not cleaned or cleaned.startswith("#") or cleaned.startswith("```"):
                 continue
             if cleaned.startswith("$ "):

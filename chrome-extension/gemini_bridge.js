@@ -212,7 +212,19 @@ function getLatestModelResponseText() {
 
   const clone = last.cloneNode(true);
   const fullRawText = clone.textContent || "";
-  const hasPrismDelimiters = /<<<PRISM_(?:META|FILE)[\s\S]*?>>>/.test(fullRawText);
+  const hasPrismDelimiters = /<<<PRISM_(?:META|FILE|CMD|TERMINAL)[\s\S]*?>>>/.test(fullRawText);
+
+  // Restore any LaTeX/KaTeX-rendered $...$ spans back to plain shell text
+  clone.querySelectorAll("[data-math]").forEach((mathEl) => {
+    const rawMath = (mathEl.getAttribute("data-math") || "")
+      .replace(/\\vert\{\}/g, "|")
+      .replace(/\\vert\b/g, "|")
+      .replace(/\\_/g, "_")
+      .replace(/\\&/g, "&");
+    if (rawMath) {
+      mathEl.replaceWith(document.createTextNode(`$${rawMath}$`));
+    }
+  });
 
   const codeBlocks = [];
   const preNodes = Array.from(clone.querySelectorAll("pre"));

@@ -38,6 +38,7 @@ import {
   declineStagedScaffold,
   declineTerminalCommand,
   extractLocalhostUrls,
+  forceUnlockTerminalRun,
   parseGitRepoUrl,
   PendingTerminalCommand,
   stageGitCloneCommand,
@@ -734,6 +735,22 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
           urls: resolved?.urls || [],
           isServer: Boolean(resolved?.isServer),
           cloneTargetDir: resolved?.cloneTargetDir || '',
+        });
+        break;
+      }
+      case 'forceUnlockTerminal': {
+        const cmdId = String(msg.cmdId || '');
+        forceUnlockTerminalRun(cmdId || undefined);
+        this.activityLogger.log({
+          stage: 'terminal',
+          status: 'cancelled',
+          summary: `Unlocked chat while terminal command continues (${cmdId || 'active'})`,
+        });
+        this.post({
+          type: 'terminalCommandBackground',
+          cmdId,
+          command: '',
+          urls: [],
         });
         break;
       }
@@ -2321,6 +2338,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       vscode.postMessage({ type: 'openWorkspaceFolder', folderPath: openFolderBtn.dataset.openFolder });
       return;
     }
+    const unlockBtn = e.target.closest('[data-force-unlock]');
+    if (unlockBtn) {
+      vscode.postMessage({ type: 'forceUnlockTerminal', cmdId: unlockBtn.dataset.forceUnlock });
+      return;
+    }
     const diffBtn = e.target.closest('[data-diff-action]');
     if (diffBtn) {
       const action = diffBtn.dataset.diffAction;
@@ -2775,11 +2797,14 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
           if (msg.isServer) {
             isTerminalRunning = false;
             syncComposerLock();
-            if (st) { st.textContent = 'Server running in new terminal'; st.style.color = 'var(--ok)'; }
+            if (st) { st.textContent = 'Server running in terminal'; st.style.color = 'var(--ok)'; }
           } else {
             isTerminalRunning = true;
             syncComposerLock();
-            if (st) { st.textContent = 'Running in new terminal...'; st.style.color = 'var(--info)'; }
+            if (st) {
+              st.innerHTML = 'Running in terminal... <button class="pill-btn" style="margin-left:6px;padding:1px 6px;font-size:10px;" data-force-unlock="' + esc(msg.cmdId) + '">Unlock Chat</button>';
+              st.style.color = 'var(--info)';
+            }
           }
           if (msg.cloneTargetDir) {
             const openRow = document.createElement('div');

@@ -419,6 +419,15 @@ export function acceptTerminalCommand(
   return entry;
 }
 
+export function forceUnlockTerminalRun(cmdId?: string): void {
+  for (const [term, meta] of activeTerminalRuns.entries()) {
+    if (!cmdId || meta.cmdId === cmdId) {
+      activeTerminalRuns.delete(term);
+      busyTerminals.add(term);
+    }
+  }
+}
+
 export interface ParsedGitTarget {
   repoUrl: string;
   repoName: string;

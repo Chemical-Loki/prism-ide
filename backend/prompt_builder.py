@@ -83,9 +83,13 @@ def build_assembled_prompt(
     sliced_code = sliced_payload.get("sliced_code", "")
     sliced_tokens = int(sliced_payload.get("sliced_tokens", 0))
 
+    raw_norm = (filename or "file.py").replace("\\", "/")
+    parts = [p for p in raw_norm.split("/") if p]
+    display_ctx = "/".join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else "file.py")
+
     sections = [
         f"[TASK: {normalized_task.upper()}] {directive}",
-        f"[CONTEXT: {os.path.basename(filename)} | Symbol: {target_symbol} | Mode: {mode}]",
+        f"[CONTEXT: {display_ctx} | Symbol: {target_symbol} | Mode: {mode}]",
         f"```\n{sliced_code}\n```",
     ]
 
@@ -105,7 +109,7 @@ def build_assembled_prompt(
         re.I,
     ):
         sections.append(
-            "[CMD FORMAT] Output runnable shell command(s) for the current OS (chain stateful steps like venv activation or cd with &&) inside <<<PRISM_CMD>>> ... <<<END_PRISM_CMD>>> (skip code rewrites if no edits are needed)."
+            "[CMD FORMAT] Output runnable shell command(s) for the current OS inside <<<PRISM_CMD>>> wrapped in a ```bash code block (prevents $ variables from formatting as math), chaining stateful steps (cd, venv, source) with && (skip code rewrites if no edits are needed)."
         )
 
     # Attach cross-file caller/callee context if a stderr traceback was supplied
