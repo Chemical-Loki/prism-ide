@@ -55,6 +55,7 @@ let terminalCounter = 0;
 let currentTerminal: vscode.Terminal | null = null;
 let currentTerminalCwd = '';
 const busyTerminals = new Set<vscode.Terminal>();
+const executionStreams = new Map<any, Promise<string>>();
 
 export function isBackgroundServerCommand(command: string): boolean {
   const c = command.trim().toLowerCase();
@@ -149,6 +150,24 @@ function ensureShellIntegrationListener(): void {
       if (event?.terminal) {
         busyTerminals.add(event.terminal);
       }
+      if (event?.execution && typeof event.execution.read === 'function') {
+        const execObj = event.execution;
+        const streamPromise = (async () => {
+          let buf = '';
+          try {
+            for await (const chunk of execObj.read()) {
+              buf += String(chunk);
+              if (buf.length > 12000) {
+                break;
+              }
+            }
+          } catch {
+            // ignore stream read errors
+          }
+          return buf;
+        })();
+        executionStreams.set(execObj, streamPromise);
+      }
     });
   }
 
@@ -174,8 +193,17 @@ function ensureShellIntegrationListener(): void {
     const exitCode = typeof event.exitCode === 'number' ? event.exitCode : 0;
     let output = '';
     try {
-      if (event.execution && typeof event.execution.read === 'function') {
-        for await (const chunk of event.execution.read()) {
+      const execObj = event.execution || meta.execution;
+      const buffered = execObj ? executionStreams.get(execObj) : undefined;
+      if (buffered) {
+        executionStreams.delete(execObj);
+        output = await Promise.race([
+          buffered,
+          new Promise<string>((resolve) => setTimeout(() => resolve(''), 400)),
+        ]);
+      }
+      if (!output && execObj && typeof execObj.read === 'function') {
+        for await (const chunk of execObj.read()) {
           output += String(chunk);
           if (output.length > 12000) break;
         }
