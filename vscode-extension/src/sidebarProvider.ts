@@ -45,6 +45,7 @@ import {
   stageTerminalCommand,
 } from './scaffoldMaterializer';
 import { PrismStatusBar } from './statusBar';
+import { ActivityFilter, ProjectActivityLogger } from './activityLogger';
 
 const SECRET_API_KEY = 'prismide.apiKey';
 const STATE_API_PROVIDER = 'prismide.apiProvider';
@@ -71,12 +72,14 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   private proposalCacheMeta = new Map<string, { prompt: string; slicedCode: string; taskType: string }>();
   private activeRequests = new Map<string, { controller: AbortController; jobId?: string }>();
   private disposables: vscode.Disposable[] = [];
+  private readonly activityLogger: ProjectActivityLogger;
 
   constructor(
     private readonly extensionContext: vscode.ExtensionContext,
     private readonly statusBar: PrismStatusBar,
     private readonly outputChannel: vscode.OutputChannel
   ) {
+    this.activityLogger = new ProjectActivityLogger(this.outputChannel);
     this.disposables.push(
       vscode.window.onDidChangeActiveTextEditor(() => this.scheduleContextRefresh()),
       vscode.window.onDidChangeTextEditorSelection(() => this.scheduleContextRefresh()),
@@ -536,6 +539,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         if (typeof msg.proposalId === 'string') {
           this.proposalCacheMeta.delete(msg.proposalId);
           const ok = await acceptDiffProposal(msg.proposalId);
+          this.activityLogger.log({
+            stage: 'diff',
+            status: ok ? 'accepted' : 'error',
+            summary: ok ? `Accepted diff proposal (${msg.proposalId})` : `Failed to accept diff (${msg.proposalId})`,
+          });
           this.post({
             type: 'diffResolved',
             proposalId: msg.proposalId,
@@ -553,6 +561,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
           if (meta) {
             await invalidateBackendCacheEntry(backendUrl, meta.prompt, meta.slicedCode, meta.taskType);
           }
+          this.activityLogger.log({
+            stage: 'diff',
+            status: 'declined',
+            summary: `Declined diff proposal (${msg.proposalId})`,
+          });
           this.post({
             type: 'diffResolved',
             proposalId: msg.proposalId,
@@ -565,6 +578,12 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       case 'approveScaffold': {
         const scaffoldId = String(msg.scaffoldId || '');
         const written = await acceptStagedScaffold(scaffoldId);
+        this.activityLogger.log({
+          stage: 'scaffold',
+          status: written > 0 ? 'accepted' : 'declined',
+          summary: `Scaffold ${written > 0 ? 'accepted' : 'empty'} (${written} file(s))`,
+          details: { scaffoldId, writtenCount: written },
+        });
         this.post({
           type: 'scaffoldResolved',
           scaffoldId,
@@ -577,6 +596,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       case 'declineScaffold': {
         const scaffoldId = String(msg.scaffoldId || '');
         await declineStagedScaffold(scaffoldId);
+        this.activityLogger.log({
+          stage: 'scaffold',
+          status: 'declined',
+          summary: `Declined scaffold (${scaffoldId})`,
+        });
         this.post({
           type: 'scaffoldResolved',
           scaffoldId,
@@ -590,6 +614,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         const cmd = String(msg.command || '');
         const stagedCmd = stageTerminalCommand(cmd, `PrismIDE: ${projectName}`);
         if (stagedCmd) {
+          this.activityLogger.log({
+            stage: 'terminal',
+            status: 'pending',
+            summary: `Staged scaffold command: ${stagedCmd.command}`,
+          });
           this.post({ type: 'terminalCommandStaged', proposal: stagedCmd });
         }
         break;
@@ -598,6 +627,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         const cmd = String(msg.command || '');
         const stagedCmd = stageTerminalCommand(cmd, 'PrismIDE');
         if (stagedCmd) {
+          this.activityLogger.log({
+            stage: 'terminal',
+            status: 'pending',
+            summary: `Staged manual command: ${stagedCmd.command}`,
+          });
           this.post({ type: 'terminalCommandStaged', proposal: stagedCmd });
         }
         break;
@@ -606,6 +640,12 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         const repoUrl = String(msg.repoUrl || '');
         const stagedClone = await stageGitCloneCommand(repoUrl);
         if (stagedClone) {
+          this.activityLogger.log({
+            stage: 'git',
+            status: 'pending',
+            summary: `Staged Git import into ${stagedClone.cloneTargetDir}`,
+            details: { repoUrl, command: stagedClone.command },
+          });
           this.post({ type: 'terminalCommandStaged', proposal: stagedClone });
         }
         break;
@@ -626,6 +666,17 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         const meta = this.proposalCacheMeta.get(cmdId);
         this.proposalCacheMeta.delete(cmdId);
         const resolved = acceptTerminalCommand(cmdId, (termRes) => {
+          this.activityLogger.log({
+            stage: 'terminal',
+            status: termRes.exitCode === 0 ? 'ok' : 'error',
+            summary: `Command exited ${termRes.exitCode}: ${termRes.command}`,
+            details: {
+              exitCode: termRes.exitCode,
+              cwd: termRes.cwd,
+              output: termRes.combinedOutput.slice(0, 1500),
+              urls: termRes.urls,
+            },
+          });
           this.post({
             type: 'terminalCommandOutput',
             cmdId,
@@ -659,6 +710,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
             });
           }
         });
+        this.activityLogger.log({
+          stage: resolved?.cloneTargetDir ? 'git' : 'terminal',
+          status: resolved ? 'accepted' : 'error',
+          summary: resolved ? `Accepted command: ${resolved.command}` : `Command not found (${cmdId})`,
+        });
         this.post({
           type: 'terminalCommandResolved',
           cmdId,
@@ -672,7 +728,12 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       }
       case 'declineTerminalCommand': {
         const cmdId = String(msg.cmdId || '');
-        declineTerminalCommand(cmdId);
+        const declined = declineTerminalCommand(cmdId);
+        this.activityLogger.log({
+          stage: declined?.cloneTargetDir ? 'git' : 'terminal',
+          status: 'declined',
+          summary: `Declined command: ${declined?.command || cmdId}`,
+        });
         const meta = this.proposalCacheMeta.get(cmdId);
         this.proposalCacheMeta.delete(cmdId);
         if (meta) {
@@ -702,6 +763,41 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         }
         this.statusBar.updateIdle();
         this.post({ type: 'taskCancelled', requestId: reqId });
+        break;
+      }
+      case 'fetchProjectLogs': {
+        const filter = (String(msg.filter || 'all') as ActivityFilter);
+        const entries = this.activityLogger.readRecent(filter, 80);
+        this.post({
+          type: 'logsList',
+          entries,
+          logPath: this.activityLogger.getProjectLogPath(),
+        });
+        break;
+      }
+      case 'clearProjectLogs': {
+        this.activityLogger.clearCurrentProject();
+        this.post({
+          type: 'logsList',
+          entries: [],
+          logPath: this.activityLogger.getProjectLogPath(),
+        });
+        break;
+      }
+      case 'openProjectLogFile': {
+        const logPath = this.activityLogger.getProjectLogPath();
+        const uri = vscode.Uri.file(logPath);
+        try {
+          await vscode.workspace.fs.stat(uri);
+        } catch {
+          this.activityLogger.log({
+            stage: 'system',
+            status: 'ok',
+            summary: 'Initialized project activity log',
+          });
+        }
+        const doc = await vscode.workspace.openTextDocument(uri);
+        await vscode.window.showTextDocument(doc, { preview: false });
         break;
       }
       case 'openExternalUrl': {
@@ -738,10 +834,26 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       });
       const stagedClone = await stageGitCloneCommand(promptText);
       if (!stagedClone) {
+        this.activityLogger.log({
+          requestId,
+          stage: 'git',
+          status: 'cancelled',
+          summary: `Git import cancelled for ${parsedGit.repoName}`,
+          details: { prompt: promptText },
+        });
         await this.appendChatHistory({ kind: 'cancelled' });
         this.post({ type: 'taskCancelled', requestId });
         return;
       }
+      this.activityLogger.log({
+        requestId,
+        stage: 'git',
+        status: 'pending',
+        provider: 'git_import',
+        model: 'git + venv',
+        summary: `Staged Git import for ${parsedGit.repoName} -> ${stagedClone.cloneTargetDir}`,
+        details: { command: stagedClone.command, targetDir: stagedClone.cloneTargetDir },
+      });
       const actionSummary = parsedGit.subPath
         ? `Ready to pull folder **${parsedGit.subPath}** from **${parsedGit.repoName}** into \`${stagedClone.cloneTargetDir}\` and create a Python \`venv\` + install \`requirements.txt\` if found.`
         : `Ready to clone **${parsedGit.repoName}** (including folders & submodules) into \`${stagedClone.cloneTargetDir}\` and create a Python \`venv\` + install \`requirements.txt\` if found.`;
@@ -942,6 +1054,25 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         },
       });
 
+      this.activityLogger.log({
+        requestId,
+        stage: result.scaffoldError ? 'parse' : 'dispatch',
+        status: result.scaffoldError ? 'error' : 'ok',
+        provider: result.provider,
+        model: result.targetModel,
+        summary: `${result.taskType} via ${result.provider} (${result.cacheHit ? 'cache hit' : `${Math.round(result.latencyMs)}ms`}, ${result.tokensSaved} tok saved)`,
+        details: {
+          prompt: promptText,
+          targetFile: result.targetFilename,
+          targetSymbol: result.targetSymbol,
+          cacheHit: result.cacheHit,
+          scaffoldError: result.scaffoldError,
+          diffFile: diffProposalData ? (diffProposalData.fileName as string) : undefined,
+          scaffoldFiles: scaffoldData ? (scaffoldData.files as string[]) : undefined,
+          terminalCommands: terminalProposals.map((t) => t.command),
+        },
+      });
+
       this.post({
         type: 'taskCompleted',
         requestId,
@@ -953,11 +1084,24 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       this.activeRequests.delete(requestId);
       this.statusBar.updateIdle();
       if (err?.name === 'AbortError') {
+        this.activityLogger.log({
+          requestId,
+          stage: 'query',
+          status: 'cancelled',
+          summary: `Request stopped by user: ${promptText.slice(0, 100)}`,
+        });
         await this.appendChatHistory({ kind: 'cancelled' });
         this.post({ type: 'taskCancelled', requestId });
         return;
       }
       const errMsg = err?.message || String(err);
+      this.activityLogger.log({
+        requestId,
+        stage: 'error',
+        status: 'error',
+        summary: errMsg,
+        details: { prompt: promptText, mode: forcedMode || 'auto' },
+      });
       await this.appendChatHistory({ kind: 'error', error: errMsg });
       this.post({
         type: 'taskFailed',
@@ -1515,6 +1659,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     <div class="header-actions">
       <button id="modelsToggle" class="pill-btn" title="Manage local models, laptop specs, and API key">Gemini Web</button>
       <button id="cacheToggle" class="pill-btn" title="View or clear local SQLite semantic cache">Cache</button>
+      <button id="logsToggle" class="pill-btn" title="View per-project activity & error logs">Logs</button>
       <button id="clearThreadBtn" class="pill-btn" title="Clear chat thread">Clear</button>
     </div>
   </div>
@@ -1593,6 +1738,23 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     <div id="cacheList" style="color:var(--muted);font-size:11px;">Loading...</div>
   </div>
 
+  <div id="logsDrawer" class="cache-drawer">
+    <div class="drawer-head">
+      <span>Project Activity Log</span>
+      <div style="display:flex;gap:4px;">
+        <button id="openLogFileBtn" class="pill-btn" title="Open raw JSONL log file">Open File</button>
+        <button id="clearLogsBtn" class="pill-btn">Clear</button>
+      </div>
+    </div>
+    <div id="logFilterPills" style="display:flex;gap:4px;margin-bottom:6px;">
+      <button class="pill-btn active" data-log-filter="all">All</button>
+      <button class="pill-btn" data-log-filter="error">Errors</button>
+      <button class="pill-btn" data-log-filter="terminal">Terminal</button>
+      <button class="pill-btn" data-log-filter="edit">Edits</button>
+    </div>
+    <div id="logsList" style="color:var(--muted);font-size:11px;">Loading...</div>
+  </div>
+
   <div id="thread" class="thread">
     <div id="emptyState" class="empty-state">
       <h3>Local-First AI Workspace</h3>
@@ -1662,9 +1824,13 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   const modelsToggle = document.getElementById('modelsToggle');
   const modelsDrawer = document.getElementById('modelsDrawer');
   const cacheToggle = document.getElementById('cacheToggle');
+  const logsToggle = document.getElementById('logsToggle');
   const clearThreadBtn = document.getElementById('clearThreadBtn');
   const cacheDrawer = document.getElementById('cacheDrawer');
+  const logsDrawer = document.getElementById('logsDrawer');
   const cacheList = document.getElementById('cacheList');
+  const logsList = document.getElementById('logsList');
+  let activeLogFilter = 'all';
   const apiKeyInput = document.getElementById('apiKeyInput');
   const apiDetectedBadge = document.getElementById('apiDetectedBadge');
   const removeApiKeyBtn = document.getElementById('removeApiKeyBtn');
@@ -1991,6 +2157,8 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     if (willOpen) {
       cacheDrawer.classList.remove('open');
       cacheToggle.classList.remove('active');
+      logsDrawer.classList.remove('open');
+      logsToggle.classList.remove('active');
       vscode.postMessage({ type: 'loadModelsOverview', quant: selectedQuant });
     }
     modelsDrawer.classList.toggle('open', willOpen);
@@ -2052,10 +2220,43 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     if (willOpen) {
       modelsDrawer.classList.remove('open');
       modelsToggle.classList.remove('active');
+      logsDrawer.classList.remove('open');
+      logsToggle.classList.remove('active');
       vscode.postMessage({ type: 'loadRecentCache' });
     }
     cacheDrawer.classList.toggle('open', willOpen);
     cacheToggle.classList.toggle('active', willOpen);
+  });
+
+  logsToggle.addEventListener('click', () => {
+    const willOpen = !logsDrawer.classList.contains('open');
+    if (willOpen) {
+      modelsDrawer.classList.remove('open');
+      modelsToggle.classList.remove('active');
+      cacheDrawer.classList.remove('open');
+      cacheToggle.classList.remove('active');
+      vscode.postMessage({ type: 'fetchProjectLogs', filter: activeLogFilter });
+    }
+    logsDrawer.classList.toggle('open', willOpen);
+    logsToggle.classList.toggle('active', willOpen);
+  });
+
+  document.getElementById('logFilterPills').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-log-filter]');
+    if (!btn) return;
+    activeLogFilter = btn.dataset.logFilter || 'all';
+    document.querySelectorAll('#logFilterPills [data-log-filter]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.logFilter === activeLogFilter);
+    });
+    vscode.postMessage({ type: 'fetchProjectLogs', filter: activeLogFilter });
+  });
+
+  document.getElementById('openLogFileBtn').addEventListener('click', () => {
+    vscode.postMessage({ type: 'openProjectLogFile' });
+  });
+
+  document.getElementById('clearLogsBtn').addEventListener('click', () => {
+    vscode.postMessage({ type: 'clearProjectLogs' });
   });
 
   document.getElementById('clearCacheOnlyBtn').addEventListener('click', () => {
@@ -2408,6 +2609,31 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         '<div class="cache-item"><div><strong>[' + esc(e.task_type) + ']</strong> ' + esc(e.user_prompt) + '</div>' +
         '<div class="cache-item-meta">' + esc(e.target_symbol || e.language) + ' &middot; ' + fmtNum(e.tokens_saved) + ' tok &middot; ' + fmtNum(e.hit_count) + ' hits</div></div>'
       )).join('');
+      return;
+    }
+
+    if (msg.type === 'logsList') {
+      const entries = msg.entries || [];
+      if (!entries.length) {
+        logsList.innerHTML = '<div style="color:var(--muted);">No activity logged for this project yet.</div>';
+        return;
+      }
+      logsList.innerHTML = entries.map((item) => {
+        const isErr = item.status === 'error' || item.stage === 'error';
+        const statusColor = isErr ? 'var(--err)' : (item.status === 'ok' || item.status === 'accepted' ? 'var(--ok)' : 'var(--muted)');
+        const timeStr = (item.ts || '').slice(11, 19);
+        const detailErr = item.details && (item.details.scaffoldError || item.details.output)
+          ? '<div style="color:var(--muted);margin-top:2px;white-space:pre-wrap;word-break:break-word;">' + esc(String(item.details.scaffoldError || item.details.output).slice(0, 220)) + '</div>'
+          : '';
+        return '<div class="cache-item">' +
+          '<div style="display:flex;justify-content:space-between;gap:6px;">' +
+            '<span><strong>[' + esc(String(item.stage || '').toUpperCase()) + ']</strong> <span style="color:' + statusColor + ';">' + esc(item.status) + '</span></span>' +
+            '<span style="color:var(--muted);font-size:10px;">' + esc(timeStr) + '</span>' +
+          '</div>' +
+          '<div>' + esc(item.summary) + '</div>' +
+          detailErr +
+        '</div>';
+      }).join('');
       return;
     }
 
