@@ -665,7 +665,11 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
     editor && targetDoc && editor.document.uri.toString() === targetDoc.uri.toString()
   );
 
-  const code = targetDoc ? targetDoc.getText() : '';
+  const code = targetDoc
+    ? targetDoc.getText()
+    : workspaceFiles.length > 0
+    ? `# Workspace files:\n${workspaceFiles.slice(0, 40).join('\n')}`
+    : '';
   const filename = targetDoc ? targetDoc.fileName : 'workspace';
   const baseDir = targetDoc ? path.dirname(targetDoc.fileName) : undefined;
   const line =

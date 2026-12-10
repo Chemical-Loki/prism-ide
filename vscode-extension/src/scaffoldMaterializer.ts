@@ -45,6 +45,8 @@ const activeTerminalRuns = new Map<
     command: string;
     cwd: string;
     isServer: boolean;
+    startedAt: number;
+    execution?: any;
     onComplete?: (result: TerminalExecutionResult) => void;
   }
 >();
@@ -162,6 +164,12 @@ function ensureShellIntegrationListener(): void {
     if (!meta) {
       return;
     }
+    if (meta.execution && event.execution && event.execution !== meta.execution) {
+      return;
+    }
+    if (!meta.execution && !String(event.execution?.commandLine?.value || '').trim() && Date.now() - meta.startedAt < 500) {
+      return;
+    }
     activeTerminalRuns.delete(event.terminal);
     const exitCode = typeof event.exitCode === 'number' ? event.exitCode : 0;
     let output = '';
@@ -255,15 +263,51 @@ export function acceptTerminalCommand(
   entry.status = 'accepted';
   const isServer = Boolean(entry.isServer);
   const terminal = getOrCreateAvailableTerminal(entry.label, entry.cwd);
-  activeTerminalRuns.set(terminal, {
+  const runMeta: {
+    cmdId: string;
+    command: string;
+    cwd: string;
+    isServer: boolean;
+    startedAt: number;
+    execution?: any;
+    onComplete?: (result: TerminalExecutionResult) => void;
+  } = {
     cmdId: entry.id,
     command: entry.command,
     cwd: entry.cwd,
     isServer,
+    startedAt: Date.now(),
     onComplete,
-  });
+  };
+  activeTerminalRuns.set(terminal, runMeta);
   terminal.show(true);
-  terminal.sendText(entry.command, true);
+
+  const shellInt = (terminal as any).shellIntegration;
+  if (shellInt && typeof shellInt.executeCommand === 'function') {
+    runMeta.execution = shellInt.executeCommand(entry.command);
+  } else {
+    let dispatched = false;
+    const onChangeShell = (vscode.window as any).onDidChangeTerminalShellIntegration;
+    let disp: vscode.Disposable | undefined;
+    if (typeof onChangeShell === 'function') {
+      disp = onChangeShell((ev: any) => {
+        if (!dispatched && ev?.terminal === terminal && ev?.shellIntegration?.executeCommand) {
+          dispatched = true;
+          disp?.dispose();
+          runMeta.startedAt = Date.now();
+          runMeta.execution = ev.shellIntegration.executeCommand(entry.command);
+        }
+      });
+    }
+    setTimeout(() => {
+      if (!dispatched) {
+        dispatched = true;
+        disp?.dispose();
+        runMeta.startedAt = Date.now();
+        terminal.sendText(entry.command, true);
+      }
+    }, 1200);
+  }
 
   // If foreground command runs in a shell without VS Code Shell Integration, avoid permanent UI lock
   if (!isServer) {
@@ -279,12 +323,12 @@ export function acceptTerminalCommand(
           stdout: '',
           stderr: '',
           exitCode: 0,
-          combinedOutput: '(running in new terminal; shell integration not attached)',
+          combinedOutput: '(running in terminal; shell integration not attached)',
           urls: entry.urls || [],
           timestamp: Date.now(),
         });
       }
-    }, 4500);
+    }, 5500);
   }
   return entry;
 }
