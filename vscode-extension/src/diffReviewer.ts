@@ -409,9 +409,30 @@ function buildProposedDocumentText(
         const scriptRe = /<script\b[^>]*>[\s\S]*?<\/script>/gi;
         for (const sm of originalText.matchAll(scriptRe)) {
           if (new RegExp(`\\bfunction\\s+${escapeRegExp(fnMatch[1])}\\b`).test(sm[0]) && sm.index !== undefined) {
+            // Preserve any existing functions in the original <script> omitted by a partial LLM rewrite
+            let mergedScript = wrappedBlock;
+            const origScriptLines = sm[0].split('\n');
+            const origFnDefs = Array.from(
+              sm[0].matchAll(/^[ \t]*(?:async\s+)?function\s+([A-Za-z_]\w*)\s*\(/gm)
+            ).map((m) => m[1]);
+            const preservedChunks: string[] = [];
+            for (const origFn of origFnDefs) {
+              if (!new RegExp(`\\bfunction\\s+${escapeRegExp(origFn)}\\b`).test(wrappedBlock)) {
+                const fnRange = findBraceSymbolRange(origScriptLines, origFn);
+                if (fnRange) {
+                  preservedChunks.push(origScriptLines.slice(fnRange[0], fnRange[1] + 1).join('\n'));
+                }
+              }
+            }
+            if (preservedChunks.length > 0 && /<\/script>/i.test(mergedScript)) {
+              mergedScript = mergedScript.replace(
+                /<\/script>/i,
+                `\n${preservedChunks.join('\n\n')}\n</script>`
+              );
+            }
             return (
               originalText.slice(0, sm.index) +
-              wrappedBlock +
+              mergedScript +
               originalText.slice(sm.index + sm[0].length)
             );
           }

@@ -252,7 +252,7 @@ def _line_window_fallback(
     }
 
 
-def _slice_html_document(code: str, raw_tokens: int, max_output_tokens: int = 1600) -> dict:
+def _slice_html_document(code: str, raw_tokens: int, max_output_tokens: int = 3200) -> dict:
     """Preserves HTML body and script blocks while compacting oversized inline <style> blocks."""
     def _compact_style(match: re.Match) -> str:
         body = match.group(2)
