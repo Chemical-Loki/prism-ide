@@ -721,6 +721,27 @@ def select_api_model(provider: str, complexity_tier: str) -> str:
     raise ValueError(f"Unsupported API provider: {provider}")
 
 
+def _post_with_retry(url: str, **kwargs) -> httpx.Response:
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            resp = httpx.post(url, **kwargs)
+            if resp.status_code in (429, 503) and attempt == 0:
+                time.sleep(1.0)
+                continue
+            resp.raise_for_status()
+            return resp
+        except (httpx.TimeoutException, httpx.HTTPStatusError) as exc:
+            last_exc = exc
+            if attempt == 0 and isinstance(exc, httpx.TimeoutException):
+                time.sleep(0.5)
+                continue
+            raise
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("API request failed")
+
+
 def call_direct_api(api_key: str, assembled_prompt: str, complexity_tier: str) -> tuple[str, str, str]:
     info = detect_api_provider(api_key)
     if not info["valid"] or not info["provider"]:
@@ -731,23 +752,23 @@ def call_direct_api(api_key: str, assembled_prompt: str, complexity_tier: str) -
 
     if provider == "gemini":
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        resp = httpx.post(
+        resp = _post_with_retry(
             url,
             params={"key": api_key.strip()},
             json={"contents": [{"parts": [{"text": assembled_prompt}]}]},
             timeout=90.0,
         )
-        resp.raise_for_status()
         data = resp.json()
         candidates = data.get("candidates") or []
         parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
         text = "".join(str(p.get("text") or "") for p in parts)
         if not text:
-            raise ValueError("Gemini API returned an empty response.")
-        return text, f"api_gemini", model
+            finish_reason = candidates[0].get("finishReason") if candidates else "NO_CANDIDATES"
+            raise ValueError(f"Gemini API returned an empty response (reason: {finish_reason}).")
+        return text, "api_gemini", model
 
     if provider == "anthropic":
-        resp = httpx.post(
+        resp = _post_with_retry(
             "https://api.anthropic.com/v1/messages",
             headers={
                 "x-api-key": api_key.strip(),
@@ -756,12 +777,11 @@ def call_direct_api(api_key: str, assembled_prompt: str, complexity_tier: str) -
             },
             json={
                 "model": model,
-                "max_tokens": 4096,
+                "max_tokens": 8192,
                 "messages": [{"role": "user", "content": assembled_prompt}],
             },
             timeout=90.0,
         )
-        resp.raise_for_status()
         data = resp.json()
         blocks = data.get("content") or []
         text = "".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text")
@@ -774,7 +794,7 @@ def call_direct_api(api_key: str, assembled_prompt: str, complexity_tier: str) -
         if provider == "groq"
         else "https://api.openai.com/v1/chat/completions"
     )
-    resp = httpx.post(
+    resp = _post_with_retry(
         base_url,
         headers={
             "Authorization": f"Bearer {api_key.strip()}",
@@ -786,7 +806,6 @@ def call_direct_api(api_key: str, assembled_prompt: str, complexity_tier: str) -
         },
         timeout=90.0,
     )
-    resp.raise_for_status()
     data = resp.json()
     text = str(((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
     if not text:

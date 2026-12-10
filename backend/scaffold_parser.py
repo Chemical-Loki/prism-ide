@@ -10,7 +10,7 @@ FILE_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 CMD_BLOCK_RE = re.compile(
-    r"(?:<{1,3}PRISM_(?:CMD|TERMINAL)>{1,3}|(?:^|\n)>{2,3})[ \t]*(?:\r?\n)?(.*?)<{1,3}END_PRISM_(?:CMD|TERMINAL)>{1,3}",
+    r"(?:<{1,3}PRISM_(?:CMD|TERMINAL)>{1,3}|(?:^|\n)>{2,3})[ \t]*(?:\r?\n)?(.*?)(?:<{1,3}END_PRISM_(?:CMD|TERMINAL)>{1,3}|$)",
     re.DOTALL,
 )
 SHELL_FENCE_RE = re.compile(
@@ -23,7 +23,7 @@ CLI_LINE_RE = re.compile(
     r"python3?|py|pytest|pip3?|uv|poetry|conda|"
     r"npm|npx|yarn|pnpm|bun|node|uvicorn|flask|"
     r"go\s+run|cargo\s+run|javac?|gcc|g\+\+|make|git|"
-    r"cd|mkdir|rm|cp|mv|touch|chmod|curl|wget|docker|"
+    r"cd|mkdir|rm|cp|mv|touch|chmod|curl|wget|docker|echo|printf|"
     r"source|\.\s+[^\s]+|export|unset|bash|sh|"
     r"\.\\[^\s]+(?:Activate\.ps1|activate(?:\.bat)?)"
     r")\b",
@@ -65,7 +65,7 @@ def extract_terminal_commands(raw_response: str) -> list[str]:
             if "<<<PRISM_FILE:" in b or "<<<PRISM_META>>>" in b or _is_opposite_os_block(b):
                 continue
             cand_lines = [l.strip() for l in b.splitlines() if l.strip() and not l.strip().startswith("#")]
-            if 1 <= len(cand_lines) <= 8 and all(CLI_LINE_RE.match(l) for l in cand_lines):
+            if 1 <= len(cand_lines) <= 12 and all(CLI_LINE_RE.match(l) for l in cand_lines):
                 raw_blocks.append(b)
 
     commands: list[str] = []
@@ -74,7 +74,7 @@ def extract_terminal_commands(raw_response: str) -> list[str]:
         block_lines: list[str] = []
         for line in block.splitlines():
             cleaned = line.strip()
-            if not cleaned or cleaned.startswith("#"):
+            if not cleaned or cleaned.startswith("#") or cleaned.startswith("```"):
                 continue
             if cleaned.startswith("$ "):
                 cleaned = cleaned[2:].strip()
@@ -93,6 +93,14 @@ def extract_terminal_commands(raw_response: str) -> list[str]:
                 commands.append(chained)
         else:
             for cleaned in block_lines:
+                if (
+                    re.match(r"^pip3?\s+(?:list|freeze|show)\b", cleaned, re.IGNORECASE)
+                    and commands
+                    and re.search(r"(?:bin/activate|Activate\.ps1|Scripts\\activate)", commands[-1], re.IGNORECASE)
+                ):
+                    if cleaned not in commands[-1]:
+                        commands[-1] = f"{commands[-1]} && {cleaned}"
+                    continue
                 if cleaned not in seen:
                     seen.add(cleaned)
                     commands.append(cleaned)

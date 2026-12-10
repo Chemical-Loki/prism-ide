@@ -1518,19 +1518,9 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     </div>
   </div>
 
-  <div class="stats-grid">
-    <div class="stat-card">
-      <div class="stat-label">CST Saved</div>
-      <div id="statSlice" class="stat-val">0</div>
-    </div>
-    <div class="stat-card">
-      <div class="stat-label">Cache Hits</div>
-      <div id="statHits" class="stat-val">0</div>
-    </div>
-    <div class="stat-card">
-      <div class="stat-label">Total Saved</div>
-      <div id="statTotal" class="stat-val">0</div>
-    </div>
+  <div style="display:flex;justify-content:space-between;align-items:center;padding:4px 12px;font-size:10px;color:var(--muted);border-bottom:1px solid var(--border);background:var(--panel);">
+    <span>Saved: <strong id="statTotal" style="color:var(--fg);">0</strong> tok (<span id="statSlice">0</span> CST)</span>
+    <span>Cache hits: <strong id="statHits" style="color:var(--fg);">0</strong></span>
   </div>
 
   <div id="modelsDrawer" class="models-drawer">
@@ -1544,9 +1534,10 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         <button class="pill-btn" data-pmode="ollama_local">Ollama</button>
         <button class="pill-btn" data-pmode="api_direct">API Key</button>
       </div>
+      <div id="geminiWebHint" style="font-size:11px;color:var(--muted);margin-top:6px;">Uses your signed-in gemini.google.com tab via the Chrome extension.</div>
     </div>
 
-    <div class="drawer-section">
+    <div id="apiKeySection" class="drawer-section" style="display:none;">
       <div class="section-title">
         <span>API Key (Auto-Detect)</span>
         <span id="apiDetectedBadge" style="font-weight:500;text-transform:none;">Not set</span>
@@ -1558,7 +1549,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       </div>
     </div>
 
-    <div class="drawer-section">
+    <div id="ollamaInstalledSection" class="drawer-section" style="display:none;">
       <div class="section-title">
         <span>Downloaded Models</span>
         <span id="ollamaStatusBadge" style="font-weight:400;text-transform:none;">--</span>
@@ -1573,7 +1564,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       </div>
     </div>
 
-    <div class="drawer-section">
+    <div id="ollamaCatalogSection" class="drawer-section" style="display:none;">
       <div class="section-title">
         <span>Install for Your Laptop</span>
         <div style="display:flex;gap:3px;" id="quantPills">
@@ -1616,19 +1607,22 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   <div class="composer">
     <div class="context-bar">
       <div id="contextLabel" class="context-text">Inspecting active file...</div>
-      <div style="display:flex;gap:4px;">
+      <div style="display:flex;gap:4px;align-items:center;">
+        <select id="modeSelect" class="pill-btn" style="padding:2px 6px;" title="Task mode">
+          <option value="auto">Auto</option>
+          <option value="fix_error">Fix</option>
+          <option value="refactor">Refactor</option>
+          <option value="explain">Explain</option>
+          <option value="write_tests">Tests</option>
+          <option value="scaffold">Scaffold</option>
+        </select>
         <button id="freshToggleBtn" class="pill-btn" title="Bypass cache for next query to get a fresh response">Fresh</button>
         <button id="sliceToggleBtn" class="pill-btn" title="Toggle between CST Slice and Full File context">CST Slice</button>
+        <button id="toolsToggleBtn" class="pill-btn" title="Git clone, manual terminal command, or traceback">+ Tools</button>
       </div>
     </div>
-    <div class="modes" id="modePills">
-      <button class="pill-btn active" data-mode="auto">Auto</button>
-      <button class="pill-btn" data-mode="fix_error">Fix</button>
-      <button class="pill-btn" data-mode="refactor">Refactor</button>
-      <button class="pill-btn" data-mode="explain">Explain</button>
-      <button class="pill-btn" data-mode="write_tests">Tests</button>
-      <button class="pill-btn" data-mode="scaffold">Scaffold</button>
-      <button id="gitToggleBtn" class="pill-btn" style="margin-left:auto;">+ Git Repo</button>
+    <div id="toolsBar" class="modes" style="display:none;">
+      <button id="gitToggleBtn" class="pill-btn">+ Git Repo</button>
       <button id="cmdToggleBtn" class="pill-btn">+ Terminal</button>
       <button id="tbToggleBtn" class="pill-btn">+ Traceback</button>
     </div>
@@ -1679,6 +1673,9 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   const sliceToggleBtn = document.getElementById('sliceToggleBtn');
   const freshToggleBtn = document.getElementById('freshToggleBtn');
   const promptInput = document.getElementById('promptInput');
+  const modeSelect = document.getElementById('modeSelect');
+  const toolsToggleBtn = document.getElementById('toolsToggleBtn');
+  const toolsBar = document.getElementById('toolsBar');
   const tracebackInput = document.getElementById('tracebackInput');
   const tbToggleBtn = document.getElementById('tbToggleBtn');
   const cmdToggleBtn = document.getElementById('cmdToggleBtn');
@@ -1773,10 +1770,8 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   }
 
   function setMode(mode) {
-    selectedMode = mode;
-    document.querySelectorAll('#modePills [data-mode]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.mode === mode);
-    });
+    selectedMode = mode || 'auto';
+    if (modeSelect) modeSelect.value = selectedMode;
   }
 
   function fmtNum(n) {
@@ -1883,9 +1878,14 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
     freshToggleBtn.classList.toggle('active', forceRefreshNext);
   });
 
-  document.getElementById('modePills').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-mode]');
-    if (btn) setMode(btn.dataset.mode);
+  modeSelect.addEventListener('change', (e) => {
+    setMode(e.target.value);
+  });
+
+  toolsToggleBtn.addEventListener('click', () => {
+    const isOpen = toolsBar.style.display === 'flex';
+    toolsBar.style.display = isOpen ? 'none' : 'flex';
+    toolsToggleBtn.classList.toggle('active', !isOpen);
   });
 
   tbToggleBtn.addEventListener('click', () => {
@@ -2226,6 +2226,10 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       document.querySelectorAll('#providerSeg [data-pmode]').forEach((b) => {
         b.classList.toggle('active', b.dataset.pmode === providerMode);
       });
+      document.getElementById('geminiWebHint').style.display = providerMode === 'gemini_web' ? 'block' : 'none';
+      document.getElementById('apiKeySection').style.display = providerMode === 'api_direct' ? 'block' : 'none';
+      document.getElementById('ollamaInstalledSection').style.display = providerMode === 'ollama_local' ? 'block' : 'none';
+      document.getElementById('ollamaCatalogSection').style.display = providerMode === 'ollama_local' ? 'block' : 'none';
 
       if (providerMode === 'ollama_local') {
         modelsToggle.textContent = 'Ollama: ' + activeOllamaModel.split(':')[0];

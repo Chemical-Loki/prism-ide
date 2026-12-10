@@ -235,11 +235,133 @@ def test_extract_venv_install_commands_chains_stateful_lines_and_skips_opposite_
         ".\\.venv\\Scripts\\Activate.ps1\n"
         "pip install --upgrade pip\n"
         "pip install -r python_dependencies.txt\n"
-        "```\n"
+        "```\n\n"
+        "Verify:\n```\npip list\n```\n"
     )
     cmds = extract_terminal_commands(gemini_web_style)
     assert len(cmds) == 1
     assert "python3 -m venv .venv" in cmds[0]
     assert "source .venv/bin/activate" in cmds[0]
     assert "pip install -r python_dependencies.txt" in cmds[0]
+    assert "pip list" in cmds[0]
     assert " && " in cmds[0]
+
+
+def test_all_three_providers_terminal_and_empty_workspace_handling(monkeypatch):
+    from fastapi.testclient import TestClient
+    import main
+    import model_manager
+
+    client = TestClient(main.app)
+
+    # 1. Empty workspace + terminal-only prompt should NOT force scaffold mode
+    q_resp = client.post(
+        "/query",
+        json={
+            "code": "",
+            "filename": "python_dependencies.txt",
+            "prompt": "use python_dependencies.txt to install packages in a virtual environment",
+            "task_type": "auto",
+            "workspace_files": [],
+        },
+    )
+    assert q_resp.status_code == 200
+    assert q_resp.json()["is_scaffold"] is False
+
+    # 2. Gemini Web (/dispatch/enqueue + /dispatch/result)
+    enq_web = client.post(
+        "/dispatch/enqueue",
+        json={
+            "provider": "gemini_web",
+            "sliced_code": "",
+            "assembled_prompt": "Install deps",
+            "prompt": "install deps",
+            "task_type": "scaffold",
+        },
+    )
+    assert enq_web.status_code == 200
+    web_job_id = enq_web.json()["job_id"]
+    res_web = client.post(
+        "/dispatch/result",
+        json={
+            "job_id": web_job_id,
+            "ai_response": "<<<PRISM_CMD>>>\npython3 -m venv .venv && source .venv/bin/activate && pip install -r requirements.txt\n<<<END_PRISM_CMD>>>",
+            "provider": "gemini_web",
+        },
+    )
+    assert res_web.status_code == 200
+    status_web = client.get(f"/dispatch/status/{web_job_id}").json()
+    assert status_web["scaffold_error"] is None
+    assert len(status_web["terminal_commands"]) == 1
+
+    # 3. Ollama Local (skips embed models + extracts terminal command)
+    monkeypatch.setattr(main, "ensure_ollama_running_sync", lambda: True)
+    monkeypatch.setattr(
+        main,
+        "list_ollama_models",
+        lambda: {"models": [{"name": "nomic-embed-text:latest"}, {"name": "qwen2.5-coder:7b"}]},
+    )
+
+    class _FakeResp:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self):
+            return {"message": {"content": "<<<PRISM_CMD>>>\npytest -q\n<<<END_PRISM_CMD>>>"}}
+
+    seen_models = []
+    def _fake_ollama_post(url, json=None, timeout=None):
+        seen_models.append(json["model"])
+        return _FakeResp()
+
+    monkeypatch.setattr(main.httpx, "post", _fake_ollama_post)
+    res_local = client.post(
+        "/dispatch/enqueue",
+        json={
+            "provider": "ollama_local",
+            "ollama_model": "missing-model:latest",
+            "sliced_code": "",
+            "assembled_prompt": "Run tests",
+            "prompt": "run tests",
+            "task_type": "general",
+        },
+    )
+    assert res_local.status_code == 200
+    assert seen_models == ["qwen2.5-coder:7b"]
+    assert res_local.json()["terminal_commands"] == ["pytest -q"]
+
+    # 4. API Direct (retries 429 once and extracts terminal command)
+    attempts = {"count": 0}
+    class _FakeApiResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise main.httpx.HTTPStatusError("err", request=None, response=None)
+        def json(self):
+            return self._payload
+
+    def _fake_api_post(url, **kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return _FakeApiResp(429, {})
+        return _FakeApiResp(200, {
+            "candidates": [{"content": {"parts": [{"text": "<<<PRISM_CMD>>>\nuvicorn main:app\n<<<END_PRISM_CMD>>>"}]}}]
+        })
+
+    monkeypatch.setattr(model_manager.httpx, "post", _fake_api_post)
+    monkeypatch.setattr(model_manager.time, "sleep", lambda _: None)
+    res_api = client.post(
+        "/dispatch/enqueue",
+        json={
+            "provider": "api_direct",
+            "api_key": "AIzaSyDummyKeyForTest1234567890",
+            "sliced_code": "",
+            "assembled_prompt": "Start server",
+            "prompt": "start server",
+            "task_type": "general",
+        },
+    )
+    assert res_api.status_code == 200
+    assert attempts["count"] == 2
+    assert res_api.json()["terminal_commands"] == ["uvicorn main:app"]

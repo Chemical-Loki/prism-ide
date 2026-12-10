@@ -409,11 +409,25 @@ def _discover_local_imports_from_disk(code: str, base_dir: str | None) -> list[d
     return found
 
 
+_TERMINAL_ONLY_PROMPT_RE = re.compile(
+    r"\b(install|pip|venv|virtual\s+env(?:ironment)?|pytest|uvicorn|npm|yarn|pnpm|git|run\s+|execute\s+|terminal|shell|command)\b",
+    re.I,
+)
+_SCAFFOLD_INTENT_RE = re.compile(
+    r"\b(create|build|scaffold|generate|bootstrap|make\s+a\s+new|project|app|website|api)\b",
+    re.I,
+)
+
+
 @app.post("/query", operation_id="query_orchestrator")
 def query_orchestrator(req: QueryRequest):
+    looks_terminal_only = bool(
+        _TERMINAL_ONLY_PROMPT_RE.search(req.prompt)
+        and not _SCAFFOLD_INTENT_RE.search(req.prompt)
+    )
     is_scaffold = (
         req.task_type.lower() == "scaffold"
-        or (not req.code.strip() and len(req.workspace_files) == 0)
+        or (not req.code.strip() and len(req.workspace_files) == 0 and not looks_terminal_only)
     )
 
     if is_scaffold:
@@ -702,7 +716,8 @@ def _finalize_sync_dispatch(
             )
             cache.record_token_savings("scaffold", effective_saved)
         except ValueError as exc:
-            scaffold_error = str(exc)
+            if not (terminal_commands and "<<<PRISM_FILE:" not in ai_text):
+                scaffold_error = str(exc)
     else:
         multi_file_manifest = extract_multifile_manifest(ai_text)
         if effective_saved > 0:
@@ -787,7 +802,9 @@ def enqueue_dispatch_job(req: DispatchRequest):
         selected_model = req.ollama_model
         installed_info = list_ollama_models()
         installed_names = [
-            str(m.get("name")) for m in (installed_info.get("models") or []) if m.get("name")
+            str(m.get("name"))
+            for m in (installed_info.get("models") or [])
+            if m.get("name") and "embed" not in str(m.get("name")).lower()
         ]
         if installed_names and selected_model not in installed_names:
             family_prefix = selected_model.split(":", 1)[0]
@@ -801,7 +818,7 @@ def enqueue_dispatch_job(req: DispatchRequest):
                     "messages": [{"role": "user", "content": req.assembled_prompt}],
                     "stream": False,
                 },
-                timeout=120.0,
+                timeout=httpx.Timeout(180.0, connect=10.0),
             )
             if resp.status_code == 404:
                 raise HTTPException(
@@ -888,7 +905,8 @@ def submit_job_result(res: JobResultPayload):
         try:
             scaffold_manifest = parse_scaffold_manifest(res.ai_response)
         except ValueError as exc:
-            scaffold_error = str(exc)
+            if not (terminal_commands and "<<<PRISM_FILE:" not in res.ai_response):
+                scaffold_error = str(exc)
     else:
         multi_file_manifest = extract_multifile_manifest(res.ai_response)
 
