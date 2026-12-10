@@ -249,6 +249,7 @@ class SliceRequest(BaseModel):
 class QueryRequest(SliceRequest):
     prompt: str
     task_type: str = "general"  # general | explain | fix_error | refactor | write_tests | scaffold
+    workspace_root: str | None = None
     workspace_files: list[str] = []
     imported_files: list[dict] = []
     stderr_traceback: str | None = None
@@ -328,11 +329,16 @@ _VALID_GEMINI_LABEL_RE = re.compile(
 @app.post("/bridge/capabilities", operation_id="register_bridge_capabilities")
 def register_bridge_capabilities(payload: BridgeCapabilitiesPayload):
     global AVAILABLE_GEMINI_MODELS
-    AVAILABLE_GEMINI_MODELS = [
-        m for m in payload.models
-        if _VALID_GEMINI_LABEL_RE.search(m.label)
-        and not re.search(r"\b(share|export|pin|rename|delete|drafts|modify)\b", m.label, re.IGNORECASE)
-    ]
+    filtered: list[dict] = []
+    for m in payload.models:
+        if not isinstance(m, dict):
+            continue
+        label = str(m.get("label") or "")
+        if _VALID_GEMINI_LABEL_RE.search(label) and not re.search(
+            r"\b(share|export|pin|rename|delete|drafts|modify)\b", label, re.IGNORECASE
+        ):
+            filtered.append(m)
+    AVAILABLE_GEMINI_MODELS = filtered
     return {"status": "registered", "count": len(AVAILABLE_GEMINI_MODELS)}
 
 
@@ -417,6 +423,80 @@ def _discover_local_imports_from_disk(code: str, base_dir: str | None) -> list[d
                 except OSError:
                     pass
     return found
+
+
+def _collect_related_slices_for_prompt(
+    req: QueryRequest,
+    target_filename: str,
+) -> list[dict]:
+    """Slices up to 4 related/mentioned workspace files so a single prompt gets full cross-file context."""
+    root_dir = req.workspace_root or req.base_dir
+    target_abs = os.path.abspath(target_filename) if target_filename else ""
+    candidates: list[dict[str, str]] = []
+    seen_paths: set[str] = set()
+
+    def _add_candidate(raw_path: str, code_text: str) -> None:
+        if not raw_path or not code_text.strip() or len(candidates) >= 4:
+            return
+        norm_key = os.path.abspath(raw_path) if os.path.isabs(raw_path) else raw_path.replace("\\", "/")
+        if norm_key == target_abs or raw_path == target_filename or norm_key in seen_paths:
+            return
+        seen_paths.add(norm_key)
+        candidates.append({"filename": raw_path, "code": code_text})
+
+    for imp in req.imported_files or []:
+        _add_candidate(str(imp.get("filename") or ""), str(imp.get("code") or ""))
+
+    if len(candidates) < 4 and root_dir and os.path.isdir(root_dir):
+        prompt_lower = (req.prompt or "").lower()
+        for rel_wf in req.workspace_files or []:
+            if len(candidates) >= 4:
+                break
+            rel_norm = str(rel_wf).replace("\\", "/")
+            base_lower = os.path.basename(rel_norm).lower()
+            if rel_norm.lower() in prompt_lower or (len(base_lower) >= 4 and base_lower in prompt_lower):
+                disk_path = os.path.join(root_dir, rel_norm)
+                if os.path.isfile(disk_path):
+                    try:
+                        with open(disk_path, "r", encoding="utf-8", errors="ignore") as f:
+                            _add_candidate(disk_path, f.read())
+                    except OSError:
+                        pass
+
+        if len(candidates) < 4 and req.code:
+            for imp in _discover_local_imports_from_disk(req.code, req.base_dir or root_dir):
+                _add_candidate(str(imp.get("filename") or ""), str(imp.get("code") or ""))
+
+    sliced_related: list[dict] = []
+    for item in candidates[:4]:
+        fpath = item["filename"]
+        if root_dir and os.path.isabs(fpath):
+            try:
+                display_name = os.path.relpath(fpath, root_dir).replace("\\", "/")
+            except ValueError:
+                display_name = os.path.basename(fpath)
+        else:
+            display_name = fpath.replace("\\", "/")
+
+        sliced_rel = slice_code_context(
+            code=item["code"],
+            line=None,
+            filename=fpath,
+            min_slice_tokens=900,
+            include_sibling_stubs=True,
+            max_sibling_stubs=15,
+            base_dir=os.path.dirname(os.path.abspath(fpath)) if os.path.isabs(fpath) else root_dir,
+        )
+        sliced_related.append(
+            {
+                "filename": fpath,
+                "display_name": display_name,
+                "target_symbol": sliced_rel.get("target_symbol") or "FILE_SCOPE",
+                "mode": sliced_rel.get("mode") or "slice",
+                "sliced_code": sliced_rel.get("sliced_code") or "",
+            }
+        )
+    return sliced_related
 
 
 _TERMINAL_ONLY_PROMPT_RE = re.compile(
@@ -525,12 +605,19 @@ def query_orchestrator(req: QueryRequest):
                     )
                     break
 
-    # 1. AST Context Slicing (<10ms)
+    # 1. AST Context Slicing (<10ms) + related workspace files
     sliced = slice_endpoint(target_req)
+    related_slices = _collect_related_slices_for_prompt(target_req, target_filename)
     lang = _detect_language(target_filename, sliced["mode"])
 
     # 2. Local SQLite + Semantic Vector Cache Check
     cache_lookup_code = sliced["sliced_code"]
+    if related_slices:
+        rel_sig = hashlib.blake2b(
+            "\n".join(f"{r['display_name']}:{r['sliced_code']}" for r in related_slices).encode("utf-8"),
+            digest_size=8,
+        ).hexdigest()
+        cache_lookup_code = f"{cache_lookup_code}\n#REL:{rel_sig}"
     if effective_traceback and effective_traceback.strip():
         tb_sig = hashlib.blake2b(effective_traceback.strip().encode("utf-8"), digest_size=8).hexdigest()
         cache_lookup_code = f"{cache_lookup_code}\n#TB:{tb_sig}"
@@ -555,6 +642,7 @@ def query_orchestrator(req: QueryRequest):
                 "dispatch_to_ai": False,
                 "is_scaffold": False,
                 "target_filename": target_filename,
+                "related_files": [r["display_name"] for r in related_slices],
                 "slice": sliced,
                 "cache": cached,
                 "assembly": None,
@@ -563,7 +651,7 @@ def query_orchestrator(req: QueryRequest):
                 "terminal_commands": extract_terminal_commands(cached["ai_response"]),
             }
 
-    # 3. Cache Miss -> Assemble Diff-Oriented Prompt & Select Provider/Model
+    # 3. Cache Miss -> Assemble Single-Shot Diff/Multi-File Prompt & Select Provider/Model
     assembly = build_assembled_prompt(
         user_prompt=target_req.prompt,
         sliced_payload=sliced,
@@ -572,9 +660,13 @@ def query_orchestrator(req: QueryRequest):
         stderr_traceback=effective_traceback,
         preferred_provider=target_req.preferred_provider,
         offline_mode=target_req.offline_mode,
+        workspace_files=target_req.workspace_files,
+        related_files=related_slices,
     )
     has_tb = bool(effective_traceback and effective_traceback.strip())
-    cross_count = len(assembly.get("cross_file_frames") or []) + len(req.imported_files or [])
+    cross_count = len(assembly.get("cross_file_frames") or []) + max(
+        len(related_slices), len(req.imported_files or [])
+    )
     assembly["complexity"] = score_prompt_complexity(
         task_type=target_req.task_type,
         sliced_tokens=int(sliced.get("sliced_tokens", 0)),
@@ -594,6 +686,7 @@ def query_orchestrator(req: QueryRequest):
         "dispatch_to_ai": True,
         "is_scaffold": False,
         "target_filename": target_filename,
+        "related_files": [r["display_name"] for r in related_slices],
         "slice": sliced,
         "cache": {"cache_hit": False},
         "assembly": assembly,

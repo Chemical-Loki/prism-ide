@@ -129,15 +129,7 @@ export function inferTaskTypeFromPrompt(prompt: string, isEmptyWorkspace: boolea
     return 'scaffold';
   }
   const lower = prompt.toLowerCase();
-  if (
-    /\b(scaffold|create project|new project|from scratch|boilerplate)\b/.test(lower) ||
-    /\b(create|make|add|generate|write)\s+(?:a\s+)?(?:new\s+|separate\s+)?file\b/.test(lower) ||
-    /\b(create|make|add|generate|write)\b[\s\S]*\b[\w.\-/]+\.(?:py|ts|tsx|js|jsx|html|css|go|rs|java|cpp|c|json|md)\b/.test(
-      lower
-    ) ||
-    /\b(\d+|two|three|four|five|multiple|both|separate)\s+files?\b/.test(lower) ||
-    /\b(one imports the other|imports? from (?:the )?other)\b/.test(lower)
-  ) {
+  if (/\b(scaffold|create\s+(?:a\s+)?(?:new\s+)?project|new\s+project|from\s+scratch|boilerplate)\b/.test(lower)) {
     return 'scaffold';
   }
   if (/\b(fix|error|bug|broken|crash|traceback|indent|indentation|syntax|failing|debug|resolve)\b/.test(lower)) {
@@ -649,10 +641,100 @@ async function pollJobUntilComplete(
   throw new Error('Timed out waiting for PrismIDE browser bridge response.');
 }
 
+async function collectRelatedWorkspaceDocs(
+  activeDoc: vscode.TextDocument | undefined,
+  prompt: string,
+  workspaceFiles: string[],
+  existingImported: vscode.TextDocument[]
+): Promise<vscode.TextDocument[]> {
+  const rootFolder = vscode.workspace.workspaceFolders?.[0];
+  if (!rootFolder || workspaceFiles.length === 0) {
+    return existingImported;
+  }
+
+  const docs: vscode.TextDocument[] = [...existingImported];
+  const seen = new Set<string>(docs.map((d) => d.uri.fsPath));
+  if (activeDoc) {
+    seen.add(activeDoc.uri.fsPath);
+  }
+
+  const addRelPath = async (relPath: string): Promise<void> => {
+    if (docs.length >= 4) {
+      return;
+    }
+    const cleanRel = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const uri = vscode.Uri.joinPath(rootFolder.uri, cleanRel);
+    if (seen.has(uri.fsPath) || !(await fileExists(uri))) {
+      return;
+    }
+    seen.add(uri.fsPath);
+    try {
+      docs.push(await vscode.workspace.openTextDocument(uri));
+    } catch {
+      // ignore unreadable/binary files
+    }
+  };
+
+  const lowerPrompt = prompt.toLowerCase();
+  const activeText = activeDoc ? activeDoc.getText() : '';
+
+  // 1. Files explicitly mentioned in the prompt
+  for (const wf of workspaceFiles) {
+    if (docs.length >= 4) break;
+    const wfLower = wf.toLowerCase();
+    const baseLower = path.posix.basename(wfLower);
+    if (lowerPrompt.includes(wfLower) || (baseLower.length >= 4 && lowerPrompt.includes(baseLower))) {
+      await addRelPath(wf);
+    }
+  }
+
+  // 2. Template / asset references inside active editor (e.g. render_template('bank.html'), src="...")
+  if (docs.length < 4 && activeText) {
+    const refMatches = activeText.matchAll(/(?:render_template\s*\(\s*['"]|src=['"]|href=['"])([^'"?#)]+)/gi);
+    for (const m of refMatches) {
+      if (docs.length >= 4) break;
+      const ref = (m[1] || '').trim().replace(/^\/+/, '');
+      if (!ref || ref.startsWith('http')) continue;
+      const refBase = path.posix.basename(ref).toLowerCase();
+      const matched = workspaceFiles.find((wf) => {
+        const wfl = wf.toLowerCase();
+        return wfl === ref.toLowerCase() || wfl.endsWith(`/${ref.toLowerCase()}`) || path.posix.basename(wfl) === refBase;
+      });
+      if (matched) {
+        await addRelPath(matched);
+      }
+    }
+  }
+
+  // 3. When no editor is open (or modifying cross-file project behavior), attach key entrypoints/manifests
+  if (docs.length < 4 && (!activeDoc || /\b(all|across|project|app|pages|files|install|run)\b/i.test(prompt))) {
+    const priorityNames = new Set([
+      'app.py',
+      'main.py',
+      'server.py',
+      'rag_agent.py',
+      'index.html',
+      'package.json',
+      'requirements.txt',
+      'python_dependencies.txt',
+    ]);
+    for (const wf of workspaceFiles) {
+      if (docs.length >= 4) break;
+      const base = path.posix.basename(wf).toLowerCase();
+      if (priorityNames.has(base)) {
+        await addRelPath(wf);
+      }
+    }
+  }
+
+  return docs;
+}
+
 export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunResult> {
   const backendUrl = getBackendUrl();
   const editor = getPrimaryCodeEditor();
   const workspaceFiles = await getWorkspaceFiles();
+  const wsRootPath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
   const hasEditorCode = Boolean(editor && editor.document.getText().trim().length > 0);
   const isEmptyWorkspace = !hasEditorCode && workspaceFiles.length === 0;
@@ -660,6 +742,12 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
 
   const errCtx = await resolveCrossFileErrorContext(editor, taskType);
   let targetDoc = errCtx.targetDoc;
+  const relatedDocs = await collectRelatedWorkspaceDocs(
+    targetDoc ?? editor?.document,
+    opts.prompt,
+    workspaceFiles,
+    errCtx.importedDocs
+  );
 
   const isActiveTarget = Boolean(
     editor && targetDoc && editor.document.uri.toString() === targetDoc.uri.toString()
@@ -671,7 +759,7 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
     ? `# Workspace files:\n${workspaceFiles.slice(0, 40).join('\n')}`
     : '';
   const filename = targetDoc ? targetDoc.fileName : 'workspace';
-  const baseDir = targetDoc ? path.dirname(targetDoc.fileName) : undefined;
+  const baseDir = targetDoc ? path.dirname(targetDoc.fileName) : wsRootPath;
   const line =
     errCtx.errorLine ?? (isActiveTarget && editor ? editor.selection.active.line + 1 : undefined);
   const selectionStart =
@@ -723,6 +811,7 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
       error_line: errCtx.errorLine,
       filename,
       base_dir: baseDir,
+      workspace_root: wsRootPath,
       audit_mode: taskType === 'fix_error',
       min_slice_tokens: opts.useFullFile ? 999999 : 600,
       selection_start: selectionStart,
@@ -730,7 +819,7 @@ export async function executePrismTask(opts: PrismRunOptions): Promise<PrismRunR
       prompt: opts.prompt,
       task_type: taskType,
       workspace_files: workspaceFiles,
-      imported_files: errCtx.importedDocs.map((d) => ({
+      imported_files: relatedDocs.map((d) => ({
         filename: d.fileName,
         code: d.getText(),
       })),

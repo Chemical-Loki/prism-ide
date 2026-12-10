@@ -990,8 +990,7 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       const isPureRunPrompt =
         hasTerminalProposals &&
         result.taskType === 'general' &&
-        (!/\b(edit|modify|change|update|fix|refactor|rewrite|add|implement|write|create)\b/i.test(promptText) ||
-          /\b(install|venv|virtual\s+env(?:ironment)?|requirements|dependencies|packages)\b/i.test(promptText));
+        !/\b(edit|modify|change|update|fix|refactor|rewrite|add|implement|write|create)\b/i.test(promptText);
 
       if ((result.isScaffold && activeManifest) || result.multiFileManifest) {
         if (activeManifest) {

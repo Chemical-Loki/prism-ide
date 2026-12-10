@@ -433,3 +433,85 @@ def test_extract_untagged_shell_assignments_and_bracket_tests():
     assert extract_terminal_commands(dup_tag) == [
         "python3 -m venv .venv && source .venv/bin/activate && pip install -r reqs.txt"
     ]
+
+
+def test_bridge_capabilities_accepts_dict_models():
+    from fastapi.testclient import TestClient
+    import main
+
+    client = TestClient(main.app)
+    resp = client.post(
+        "/bridge/capabilities",
+        json={"models": [{"label": "2.5 Flash", "enabled": True}, {"label": "Share", "enabled": True}]},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["count"] == 1
+
+
+def test_single_shot_query_attaches_related_files_and_extracts_files_plus_commands(monkeypatch):
+    from fastapi.testclient import TestClient
+    import main
+    import model_manager
+
+    client = TestClient(main.app)
+    q_resp = client.post(
+        "/query",
+        json={
+            "code": "from rag_agent import ExamPrepRAG\napp = None\n",
+            "filename": "/tmp/proj/app.py",
+            "base_dir": "/tmp/proj",
+            "workspace_root": "/tmp/proj",
+            "workspace_files": ["app.py", "rag_agent.py", "templates/index.html", "templates/bank.html"],
+            "imported_files": [
+                {"filename": "/tmp/proj/templates/index.html", "code": "<html><body><div id='chatBox'></div></body></html>"},
+            ],
+            "prompt": "persist chat in templates/index.html, update app.py route, and run pytest",
+            "task_type": "general",
+            "force_refresh": True,
+        },
+    )
+    assert q_resp.status_code == 200
+    data = q_resp.json()
+    assert data["related_files"] == ["templates/index.html"]
+    assembled = data["assembly"]["assembled_prompt"]
+    assert "[WORKSPACE FILES]" in assembled
+    assert "[RELATED FILE: templates/index.html" in assembled
+    assert "[MULTI-FILE OUTPUT FORMAT]" in assembled
+    assert "[CMD FORMAT]" in assembled
+
+    mock_resp = (
+        "<<<PRISM_FILE: app.py>>>\n"
+        "print('updated app')\n"
+        "<<<END_PRISM_FILE>>>\n"
+        "<<<PRISM_FILE: templates/index.html>>>\n"
+        "<html><body>updated</body></html>\n"
+        "<<<END_PRISM_FILE>>>\n"
+        "<<<PRISM_CMD>>>\n"
+        "pytest -q\n"
+        "<<<END_PRISM_CMD>>>"
+    )
+    monkeypatch.setattr(
+        model_manager, "call_direct_api", lambda **kwargs: (mock_resp, "gemini", "gemini-2.5-flash")
+    )
+    monkeypatch.setattr(
+        main, "call_direct_api", lambda **kwargs: (mock_resp, "gemini", "gemini-2.5-flash")
+    )
+    d_resp = client.post(
+        "/dispatch/enqueue",
+        json={
+            "provider": "api_direct",
+            "api_key": "AIzaSyDummyKeyForTest1234567890",
+            "sliced_code": "print('old')",
+            "assembled_prompt": assembled,
+            "prompt": "persist chat and run pytest",
+            "task_type": "general",
+        },
+    )
+    assert d_resp.status_code == 200
+    d_json = d_resp.json()
+    assert [f["path"] for f in d_json["multi_file_manifest"]["files"]] == [
+        "app.py",
+        "templates/index.html",
+    ]
+    assert d_json["terminal_commands"] == ["pytest -q"]
+

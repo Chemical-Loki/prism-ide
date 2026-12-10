@@ -1,6 +1,6 @@
 # PrismIDE
 
-A local-first AI coding assistant consisting of a VS Code sidebar extension, a FastAPI orchestrator, and an optional Chrome bridge. PrismIDE narrows code context with Tree-sitter before sending prompts, caches prior responses locally in SQLite, and stages proposed single-file or multi-file workspace changes behind Accept / Decline controls.
+A local-first AI coding assistant consisting of a VS Code sidebar extension, a FastAPI orchestrator, and an optional Chrome bridge. PrismIDE compresses code and related workspace files with Tree-sitter AST/CST slicing before sending prompts, caches prior responses locally in SQLite, executes single-shot cross-file edits and terminal commands behind Accept / Decline controls, and maintains per-project chat history and structured JSONL diagnostics.
 
 <p align="center">
   <img src="https://www.sciencing.com/sciencing/happens-light-passes-through-prism-8557530/2c1f45fec56b4d67a88082b5181bec33.jpg" alt="White light dispersing into a spectrum through a glass prism" width="640" />
@@ -15,25 +15,32 @@ A local-first AI coding assistant consisting of a VS Code sidebar extension, a F
 ### 1. Three Inference Backends
 Switch between providers in the PrismIDE VS Code sidebar (`prismide.providerMode`):
 
+- **Gemini Web Bridge (`gemini_web`)** — Manifest V3 Chrome extension (`chrome-extension/`) that relays prompts through an open, logged-in `https://gemini.google.com` tab via local polling on `127.0.0.1:8000` (with automatic new-chat sync on folder change and capability filtering).
+- **Direct API (`api_direct`)** — Calls provider REST APIs directly from the local backend using auto-detected key prefixes (`AIza...` / `AQ.` -> Gemini, `sk-ant-...` -> Anthropic, `gsk_...` -> Groq, `sk-...` -> OpenAI) stored only in VS Code SecretStorage.
 - **Ollama Local (`ollama_local`)** — Talks to a local Ollama daemon (`http://127.0.0.1:11434` by default).
   - Detects system RAM to filter a curated coding-model catalog (`qwen2.5-coder` `1.5b`–`32b` and `deepseek-coder:6.7b`) across `q4_K_M`, `q5_K_M`, and `q8_0` quantizations.
   - Supports in-IDE Ollama installation and model pulling with percentage progress reporting on **macOS and Windows**, plus receipt-tracked uninstallation (`~/.prismide/ollama_install.json`) when installed by PrismIDE.
-- **Direct API (`api_direct`)** — Calls provider REST APIs directly from the local backend using your key prefix (`AIza...` -> Gemini, `sk-ant-...` -> Anthropic, `gsk_...` -> Groq, `sk-...` -> OpenAI) without storing keys on disk.
-- **Gemini Web Bridge (`gemini_web`)** — Manifest V3 Chrome extension (`chrome-extension/`) that relays prompts through an open, logged-in `https://gemini.google.com` tab via local polling on `127.0.0.1:8000`.
 
-### 2. Tree-sitter CST Context Slicing (`backend/ast_slicer.py`)
-- Uses `tree-sitter-language-pack` and `tiktoken` (`cl100k_base`) to extract the enclosing symbol/class, surrounding signatures, and relevant imports under a strict token ceiling instead of always uploading an entire file.
+### 2. Tree-sitter CST Context Slicing & Single-Shot Workspace Context (`backend/ast_slicer.py`)
+- Uses `tree-sitter-language-pack` and `tiktoken` (`cl100k_base`) to extract enclosing symbols, signatures, and imports within a token ceiling, plus smart HTML slicing that compacts oversized `<style>` blocks while preserving DOM structure and `<script>` logic.
+- Automatically discovers and slices up to 4 related workspace files (local imports, HTML/template references, files named in your prompt, and key entrypoints/manifests) alongside a `[WORKSPACE FILES]` overview so prompts spanning multiple files and commands resolve in a single pass.
 - Configured extensions: `.py`, `.js`, `.jsx`, `.ts`, `.tsx`, `.html`, `.htm`, `.css`, `.java`, `.cpp`, `.cc`, `.c`, `.go`, `.rs`, and `.cs`.
-- Resolves local relative imports on disk and targets imported files when stack traces point into helper modules.
-- Token reduction varies by file length and task: large single-symbol edits save significantly more tokens than short files or greenfield scaffolds.
+- Resolves local relative imports and workspace diagnostics across imported modules when fixing errors.
 
 ### 3. Local SQLite Exact & Semantic Cache (`backend/semantic_cache.py`)
 - Stores prompt/response pairs in `backend/prism_cache.db` (SQLite WAL mode, 2,000-entry LRU limit, 30-day default TTL) and tracks estimated token savings in `savings_ledger`.
-- Uses `all-MiniLM-L6-v2` (`sentence-transformers`) embeddings for paraphrase matching while scoping lookups by symbol/code hash so `explain`, `edit`, and `fix_error` queries do not collide across different functions.
+- Uses `all-MiniLM-L6-v2` (`sentence-transformers`) embeddings for paraphrase matching while scoping lookups by symbol, related-file signature, traceback signature, and task type, with automatic invalidation when a proposed diff or terminal command is declined.
 
-### 4. Workspace Staging & Accept / Decline Review
-- Parses both structured multi-file responses (`<<<PRISM_FILE: path>>> ... <<<END_PRISM_FILE>>>`) and Markdown/comment-labeled fenced code blocks, rejecting absolute paths and `../` traversal.
-- Writes or previews proposed changes across one or multiple workspace files with **Accept** and **Decline** actions in the extension.
+### 4. Single-Shot Multi-File Staging, Diff Review & Terminal Execution
+- Parses structured multi-file responses (`<<<PRISM_FILE: path>>> ... <<<END_PRISM_FILE>>>`), Markdown/comment-labeled fenced code blocks, unified diffs, and project scaffolds (`<<<PRISM_META>>>`) while blocking absolute paths and `../` traversal.
+- Routes cross-file edits directly to their matching workspace file (even when another tab is active) and applies unified diff hunks cleanly or merges HTML changes without dropping unrelated `<script>` functions or compacted `<style>` blocks.
+- Extracts runnable shell steps from `<<<PRISM_CMD>>>` or shell fences (chaining stateful `venv`/`cd` steps cleanly) and executes approved commands in VS Code integrated terminals behind **Accept / Decline** buttons — automatically unlocking chat when a long-running local server starts, surfacing clickable `localhost` links in chat, and feeding command errors back for autofix.
+- Supports pasting a Git repository or folder URL to clone/pull into the workspace and optionally create a Python virtual environment and install dependencies.
+
+### 5. Per-Project Chat Persistence, Controls & Activity Logs
+- Stores chat history scoped per workspace folder so reloading VS Code preserves each project's conversation without leaking across folders, and triggers a fresh Gemini Web chat when switching workspaces.
+- Locks duplicate sends while a prompt or non-server command is active (with an explicit **Stop** control to abort in-flight jobs).
+- Logs structured per-project lifecycle events (`query`, `dispatch`, `parse`, `diff`, `scaffold`, `terminal`, `git`, `error`) to `~/.prism-ide/logs/<project>-<hash>.jsonl` with an in-sidebar log viewer.
 
 ---
 
@@ -42,27 +49,28 @@ Switch between providers in the PrismIDE VS Code sidebar (`prismide.providerMode
 ```text
 prism-ide/
 ├── backend/
-│   ├── main.py                  # FastAPI endpoints (/query, /slice, /models/*, /dispatch/*, /cache/*)
-│   ├── ast_slicer.py            # Tree-sitter CST context slicer & tiktoken token budgeter
+│   ├── main.py                  # FastAPI endpoints (/query, /slice, /models/*, /dispatch/*, /cache/*, /bridge/*)
+│   ├── ast_slicer.py            # Tree-sitter CST context slicer, HTML compactor & tiktoken budgeter
 │   ├── model_manager.py         # RAM detection, quantized catalog, Ollama setup/pull/uninstall, direct APIs
-│   ├── prompt_builder.py        # Task directives & single/multi-file prompt templates
-│   ├── scaffold_parser.py       # Manifest & Markdown multi-file response parser with path sanitization
-│   ├── semantic_cache.py        # SQLite WAL cache with exact + MiniLM embedding lookup
+│   ├── prompt_builder.py        # Task directives & single-shot cross-file / scaffold / command prompt templates
+│   ├── scaffold_parser.py       # Manifest, multi-file, Markdown & OS-aware terminal command parser
+│   ├── semantic_cache.py        # SQLite WAL cache with exact + MiniLM embedding lookup & invalidation
 │   ├── benchmarks/              # Comparison script (google-genai)
-│   └── tests/                   # Pytest unit & robustness suite
+│   └── tests/                   # Pytest unit, pipeline & robustness suite
 ├── chrome-extension/
 │   ├── manifest.json            # Chrome MV3 manifest for gemini.google.com & 127.0.0.1:8000
 │   ├── background.js            # Background service worker fetch relay
-│   └── gemini_bridge.js         # Gemini web DOM bridge & model capability reporter
+│   └── gemini_bridge.js         # Gemini web DOM bridge, new-chat sync & model capability reporter
 ├── vscode-extension/
 │   ├── package.json             # Extension manifest, commands, keybindings, settings
 │   ├── media/prism-icon.svg     # Activity bar icon
 │   └── src/
 │       ├── extension.ts         # Activation, commands (Ask/Explain/Fix/Scaffold/Stats), diff scheme
-│       ├── sidebarProvider.ts   # Sidebar webview UI, setup progress, Accept/Decline staging
-│       ├── prismClient.ts       # Backend HTTP client
-│       ├── diffReviewer.ts      # Virtual diff provider & workspace file staging/rollback
-│       ├── scaffoldMaterializer.ts # Safe multi-file materialization & task execution helpers
+│       ├── sidebarProvider.ts   # Sidebar webview UI, scoped chat history, Stop/logs, Accept/Decline staging
+│       ├── prismClient.ts       # Backend HTTP client, workspace/import discovery & cross-file error context
+│       ├── diffReviewer.ts      # Virtual diff provider, cross-file targeting & HTML/diff merge helpers
+│       ├── scaffoldMaterializer.ts # Workspace-aware multi-file staging, terminal runner & Git/venv importer
+│       ├── activityLogger.ts    # Per-project JSONL activity logger (~/.prism-ide/logs/)
 │       └── statusBar.ts         # Bottom status bar counter
 └── requirements.txt             # Pinned Python dependencies
 ```
@@ -83,7 +91,7 @@ pip install -r requirements.txt
 
 Verify the server is up at `http://127.0.0.1:8000/health`.
 
-### 2. Build / Run the VS Code Extension
+### 2. Build / Install the VS Code Extension
 Requires Node.js 18+ and VS Code `^1.85.0`:
 
 ```bash
@@ -92,7 +100,7 @@ npm install
 npm run compile
 ```
 
-- Open `vscode-extension/` in VS Code and press `F5` to launch an Extension Development Host, or package with `npm run package` to build a `.vsix` for local installation.
+- Open `vscode-extension/` in VS Code and press `F5` to launch an Extension Development Host, or package & install locally with `npx @vscode/vsce package --allow-missing-repository --skip-license --out prism-ide-0.5.0.vsix && code --install-extension prism-ide-0.5.0.vsix --force`.
 - Default shortcut: `Cmd+Shift+I` (macOS) / `Ctrl+Shift+I` (Windows/Linux) opens the **PrismIDE** sidebar.
 
 ### 3. Chrome Bridge (Optional — only for Gemini Web mode)
@@ -118,7 +126,7 @@ npm run compile
 Run all automated checks from the repository root:
 
 ```bash
-# Backend unit, slicer, cache, scaffold & model-manager tests (47 tests)
+# Backend unit, slicer, cache, scaffold & model-manager tests (60 tests)
 ./backend/venv/bin/pytest backend/tests -v
 
 # Chrome extension JS syntax check

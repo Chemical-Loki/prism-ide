@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
+import { applyUnifiedDiff, resolveWorkspaceFileUri } from './diffReviewer';
 
 export interface ScaffoldFile {
   path: string;
@@ -605,12 +606,15 @@ export async function stageScaffoldFiles(
   }
 
   const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
   const writtenFiles: string[] = [];
   const previousContents = new Map<string, Uint8Array | null>();
 
   for (const file of manifest.files) {
-    const normalizedRel = path.normalize(file.path).replace(/^(\.\.(\/|\\|$))+/, '');
-    const targetUri = vscode.Uri.joinPath(rootFolder.uri, normalizedRel);
+    const fallbackRel = path.normalize(file.path).replace(/^(\.\.(\/|\\|$))+/, '');
+    const resolved = await resolveWorkspaceFileUri(file.path);
+    const targetUri = resolved ? resolved.uri : vscode.Uri.joinPath(rootFolder.uri, fallbackRel);
+    const relKey = vscode.workspace.asRelativePath(targetUri, false).replace(/\\/g, '/') || fallbackRel;
 
     let prev: Uint8Array | null = null;
     try {
@@ -618,11 +622,19 @@ export async function stageScaffoldFiles(
     } catch {
       prev = null;
     }
-    previousContents.set(normalizedRel, prev);
+    previousContents.set(relKey, prev);
+
+    let finalContent = file.content;
+    if (prev !== null && /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@/m.test(file.content)) {
+      const patched = applyUnifiedDiff(decoder.decode(prev), file.content);
+      if (patched !== null) {
+        finalContent = patched;
+      }
+    }
 
     await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(targetUri, '..'));
-    await vscode.workspace.fs.writeFile(targetUri, encoder.encode(file.content));
-    writtenFiles.push(normalizedRel);
+    await vscode.workspace.fs.writeFile(targetUri, encoder.encode(finalContent));
+    writtenFiles.push(relKey);
   }
 
   const openCount = Math.min(3, writtenFiles.length);

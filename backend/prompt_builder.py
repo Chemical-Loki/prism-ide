@@ -65,8 +65,10 @@ def build_assembled_prompt(
     stderr_traceback: str | None = None,
     preferred_provider: str | None = None,
     offline_mode: bool = False,
+    workspace_files: list[str] | None = None,
+    related_files: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Formats compressed AST slices and optional stack traces into a minimal LLM prompt."""
+    """Formats compressed AST slices, related workspace files, and stack traces into a single-shot LLM prompt."""
     normalized_task = task_type if task_type in TASK_DIRECTIVES else "general"
     directive = TASK_DIRECTIVES[normalized_task]
     if (
@@ -87,51 +89,88 @@ def build_assembled_prompt(
     parts = [p for p in raw_norm.split("/") if p]
     display_ctx = "/".join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else "file.py")
 
-    use_edit_format = bool(
-        sliced_code.strip()
-        and normalized_task in ("general", "fix_error", "refactor")
-        and re.search(
-            r"\b(add|feature|edit|modify|change|update|fix|refactor|rewrite|implement|insert|persist|keep)\b",
+    wants_code_change = bool(
+        re.search(
+            r"\b(add|feature|edit|modify|change|update|fix|refactor|rewrite|implement|insert|persist|keep|create|make|build|generate|write|connect|integrate)\b",
             user_prompt,
             re.I,
         )
+    )
+    wants_terminal = bool(
+        re.search(
+            r"\b(run|execute|terminal|shell|command|cli|install|setup|venv|virtual\s+env(?:ironment)?|requirements|dependencies|packages|pip\s+install|npm\s+install|pytest|uvicorn|npm\s+run|git\s+)\b",
+            user_prompt,
+            re.I,
+        )
+    )
+    wants_multi_file = bool(
+        re.search(
+            r"\b(\d+|two|three|four|five|multiple|both|all|every|across|separate)\s+(?:files?|pages?|templates?|modules?)\b|imports?\s+the\s+other|\b(create|make|add|generate|write)\s+(?:a\s+)?(?:new\s+|separate\s+)?file\b",
+            user_prompt,
+            re.I,
+        )
+        or (related_files and len(related_files) > 0 and wants_code_change)
+    )
+
+    use_edit_format = bool(
+        sliced_code.strip()
+        and normalized_task in ("general", "fix_error", "refactor")
+        and wants_code_change
         and (
             raw_norm.lower().endswith((".html", ".htm", ".css", ".jsx", ".tsx", ".vue", ".svelte"))
             or target_symbol in ("FILE_SCOPE", "FULL_FILE", "FILE_OUTLINE")
         )
     )
-    if use_edit_format and normalized_task == "general":
-        directive = "Apply the requested change using the provided AST code context."
+    if (use_edit_format or wants_multi_file) and normalized_task in ("general", "fix_error", "refactor"):
+        if wants_multi_file:
+            directive = (
+                "Produce the COMPLETE solution across all needed workspace files and commands in THIS SINGLE RESPONSE "
+                "using the provided AST contexts so no follow-up prompts are required."
+            )
+        elif normalized_task == "general":
+            directive = "Apply the requested change completely in a single response using the provided AST code context."
 
     sections = [
         f"[TASK: {normalized_task.upper()}] {directive}",
         f"[CONTEXT: {display_ctx} | Symbol: {target_symbol} | Mode: {mode}]",
-        f"```\n{sliced_code}\n```",
     ]
+    if sliced_code.strip():
+        sections.append(f"```\n{sliced_code}\n```")
+
+    if workspace_files:
+        file_list = ", ".join(workspace_files[:40])
+        if len(workspace_files) > 40:
+            file_list += f", ... (+{len(workspace_files) - 40} more)"
+        sections.append(f"[WORKSPACE FILES] {file_list}")
+
+    if related_files:
+        for rel_item in related_files[:4]:
+            rel_name = str(rel_item.get("display_name") or rel_item.get("filename") or "related_file")
+            rel_sym = str(rel_item.get("target_symbol") or "FILE_SCOPE")
+            rel_mode = str(rel_item.get("mode") or "slice")
+            rel_code = str(rel_item.get("sliced_code") or "").strip()
+            if rel_code:
+                sections.append(
+                    f"[RELATED FILE: {rel_name} | Symbol: {rel_sym} | Mode: {rel_mode}]\n```\n{rel_code}\n```"
+                )
 
     if use_edit_format:
         sections.append(
             "[EDIT FORMAT] Do NOT output a bare partial snippet that omits existing code. "
-            "Return EITHER a unified diff (```diff with @@ hunks) OR the COMPLETE updated file preserving all existing HTML/code."
+            "For single-file edits to the active file, return EITHER a unified diff (```diff with @@ hunks) OR the COMPLETE updated file preserving all existing HTML/code."
         )
 
-    if re.search(
-        r"\b(\d+|two|three|four|five|multiple|both|separate)\s+files?\b|imports?\s+the\s+other|\b(create|make|add|generate|write)\s+(?:a\s+)?(?:new\s+|separate\s+)?file\b",
-        user_prompt,
-        re.I,
-    ):
+    if wants_multi_file or (workspace_files and wants_code_change and normalized_task != "explain"):
         sections.append(
             "[MULTI-FILE OUTPUT FORMAT]\n"
-            "If creating or editing files by name, output EVERY file on new lines inside <<<PRISM_FILE: relative/path.ext>>> ... <<<END_PRISM_FILE>>> blocks (no triple-quote wrappers)."
+            "When creating new files, editing MORE than one file, or editing a workspace file OTHER than the active [CONTEXT] file, "
+            "output EVERY modified/created file in this single response using exact relative workspace paths:\n"
+            "<<<PRISM_FILE: relative/path.ext>>>\ncomplete updated file content (preserve existing code)\n<<<END_PRISM_FILE>>>"
         )
 
-    if re.search(
-        r"\b(run|execute|terminal|shell|command|cli|install|setup|venv|virtual\s+env(?:ironment)?|requirements|dependencies|packages|pip\s+install|npm\s+install|pytest|uvicorn|npm\s+run|git\s+)\b",
-        user_prompt,
-        re.I,
-    ):
+    if wants_terminal:
         sections.append(
-            "[CMD FORMAT] Output runnable shell command(s) for the current OS inside <<<PRISM_CMD>>> wrapped in a ```bash code block (prevents $ variables from formatting as math), chaining stateful steps (cd, venv, source) with && (skip code rewrites if no edits are needed)."
+            "[CMD FORMAT] Output runnable shell command(s) for the current OS inside <<<PRISM_CMD>>> wrapped in a ```bash code block (prevents $ variables from formatting as math), chaining stateful steps (cd, venv, source) with &&. If code edits are also needed, emit the <<<PRISM_FILE>>> / code block AND the <<<PRISM_CMD>>> block together in the same response."
         )
 
     # Attach cross-file caller/callee context if a stderr traceback was supplied

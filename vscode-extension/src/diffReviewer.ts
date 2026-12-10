@@ -134,7 +134,7 @@ function extractCodeBlock(aiResponse: string): ExtractedCodeBlock | null {
   return null;
 }
 
-function applyUnifiedDiff(originalText: string, diffText: string): string | null {
+export function applyUnifiedDiff(originalText: string, diffText: string): string | null {
   const lines = originalText.replace(/\r\n/g, '\n').split('\n');
   const diffLines = diffText.replace(/\r\n/g, '\n').split('\n');
 
@@ -521,6 +521,84 @@ async function pickNewWorkspaceUri(suggestedName: string): Promise<vscode.Uri | 
   return vscode.Uri.joinPath(rootFolder.uri, `${parsed.name}_${Date.now()}${parsed.ext}`);
 }
 
+export async function resolveWorkspaceFileUri(rawPath: string): Promise<{
+  uri: vscode.Uri;
+  existed: boolean;
+} | null> {
+  const rootFolder = vscode.workspace.workspaceFolders?.[0];
+  if (!rootFolder) {
+    return null;
+  }
+  const cleaned = rawPath
+    .trim()
+    .replace(/^`+|`+$/g, '')
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '');
+  const normalizedRel = path.posix
+    .normalize(cleaned)
+    .replace(/^(\.\.\/)+/, '')
+    .replace(/^\.\//, '');
+  if (!normalizedRel || normalizedRel === '.' || normalizedRel === '..') {
+    return null;
+  }
+
+  const directUri = vscode.Uri.joinPath(rootFolder.uri, normalizedRel);
+  try {
+    await vscode.workspace.fs.stat(directUri);
+    return { uri: directUri, existed: true };
+  } catch {
+    // Check nested subfolders by basename + suffix (e.g. "bank.html" -> "Partially-working-RAG/templates/bank.html")
+  }
+
+  const baseName = path.posix.basename(normalizedRel);
+  if (baseName) {
+    const matches = await vscode.workspace.findFiles(
+      `**/${baseName}`,
+      '{**/node_modules/**,**/.git/**,**/venv/**,**/.venv/**,**/__pycache__/**}',
+      15
+    );
+    if (matches.length > 0) {
+      const lowerNorm = normalizedRel.toLowerCase();
+      const suffixMatch = matches.find((m) =>
+        vscode.workspace.asRelativePath(m, false).replace(/\\/g, '/').toLowerCase().endsWith(lowerNorm)
+      );
+      if (suffixMatch) {
+        return { uri: suffixMatch, existed: true };
+      }
+      if (matches.length === 1) {
+        return { uri: matches[0], existed: true };
+      }
+    }
+  }
+
+  return { uri: directUri, existed: false };
+}
+
+function extractExplicitTargetPath(aiResponse: string, codeBlockText: string): string | null {
+  const mdRe =
+    /(?:^|\n)[ \t]*(?:#{1,6}[ \t]*|\*\*|[-*]|\d+\.|File(?:\s+\d+)?:|[ \t]|`)*([A-Za-z0-9_.\-/]+\.[A-Za-z0-9_+-]+)(?:`|\*\*|:|[ \t])*\r?\n```[\w+-]*[ \t]*\r?\n/g;
+  let bestPath: string | null = null;
+  for (const m of aiResponse.matchAll(mdRe)) {
+    const cand = (m[1] || '').trim();
+    if (cand && !/^(?:diff|patch)$/i.test(cand)) {
+      bestPath = cand;
+      break;
+    }
+  }
+  if (bestPath) {
+    return bestPath;
+  }
+
+  const firstLine = (codeBlockText.split(/\r?\n/, 1)[0] || '').trim();
+  const commentMatch = firstLine.match(
+    /^(?:#|\/\/|\/\*|--|<!--)[ \t]*(?:File(?:\s+\d+)?:[ \t]*)?`?([A-Za-z0-9_.\-/]+\.[A-Za-z0-9_+-]+)`?[ \t]*(?:\*\/|-->)?[ \t]*$/i
+  );
+  if (commentMatch?.[1]) {
+    return commentMatch[1].trim();
+  }
+  return null;
+}
+
 export interface PendingDiffProposal {
   id: string;
   fileName: string;
@@ -552,9 +630,32 @@ export async function stageDiffProposal(
     return null;
   }
 
-  const existingDoc = targetDoc ?? editor?.document;
+  let existingDoc = targetDoc ?? editor?.document;
   if (existingDoc && taskType === 'explain') {
     return null;
+  }
+
+  const explicitTarget = extractExplicitTargetPath(aiResponse, extracted.code);
+  let explicitNewUri: vscode.Uri | null = null;
+  if (explicitTarget) {
+    const resolved = await resolveWorkspaceFileUri(explicitTarget);
+    if (resolved) {
+      if (resolved.existed) {
+        if (!existingDoc || existingDoc.uri.toString() !== resolved.uri.toString()) {
+          try {
+            existingDoc = await vscode.workspace.openTextDocument(resolved.uri);
+          } catch {
+            // Fall back to existingDoc
+          }
+        }
+      } else {
+        const activeBase = existingDoc ? path.basename(existingDoc.fileName).toLowerCase() : '';
+        if (path.posix.basename(explicitTarget).toLowerCase() !== activeBase) {
+          existingDoc = undefined;
+          explicitNewUri = resolved.uri;
+        }
+      }
+    }
   }
 
   if (existingDoc) {
@@ -591,9 +692,9 @@ export async function stageDiffProposal(
     return proposal;
   }
 
-  // No file was open -> create a new file in the workspace directly so user sees it right away
+  // No file matched on disk -> create the new file in the workspace directly so user sees it right away
   const suggestedName = suggestFilenameForBlock(extracted, taskType);
-  const newUri = await pickNewWorkspaceUri(suggestedName);
+  const newUri = explicitNewUri ?? (await pickNewWorkspaceUri(suggestedName));
   if (!newUri) {
     return null;
   }

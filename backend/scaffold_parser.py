@@ -53,19 +53,20 @@ def extract_terminal_commands(raw_response: str) -> list[str]:
     if not text:
         return []
 
-    raw_blocks = CMD_BLOCK_RE.findall(text)
+    cmd_search_text = FILE_BLOCK_RE.sub("", text).strip()
+    raw_blocks = CMD_BLOCK_RE.findall(cmd_search_text)
     if not raw_blocks:
         # Ignore shell blocks that actually wrap delimiter manifests or target the opposite OS
         raw_blocks = [
             b
-            for b in SHELL_FENCE_RE.findall(text)
+            for b in SHELL_FENCE_RE.findall(cmd_search_text)
             if "<<<PRISM_FILE:" not in b
             and "<<<PRISM_META>>>" not in b
             and not _is_opposite_os_block(b)
         ]
     if not raw_blocks:
         # Handle models that emit untagged/text fences containing only CLI runner lines
-        for b in UNTAGGED_FENCE_RE.findall(text):
+        for b in UNTAGGED_FENCE_RE.findall(cmd_search_text):
             if "<<<PRISM_FILE:" in b or "<<<PRISM_META>>>" in b or _is_opposite_os_block(b):
                 continue
             cand_lines = [l.strip() for l in b.splitlines() if l.strip() and not l.strip().startswith("#")]
