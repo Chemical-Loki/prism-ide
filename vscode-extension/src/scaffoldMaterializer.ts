@@ -59,8 +59,22 @@ let currentTerminalCwd = '';
 const busyTerminals = new Set<vscode.Terminal>();
 const executionStreams = new Map<any, Promise<string>>();
 
+export function isPackageInstallCommand(command: string): boolean {
+  const c = command.trim().toLowerCase();
+  return (
+    /\b(?:pip3?\s+install|pip3?\b[^\n]*\binstall|uv\s+(?:pip\s+install|add|sync)|poetry\s+(?:install|add)|conda\s+install|mamba\s+install|brew\s+install|apt(?:-get)?\s+install|cargo\s+install|go\s+(?:get|install))\b/.test(
+      c
+    ) ||
+    /\b(?:npm|yarn|pnpm|bun)\s+(?:install|i|add|ci)\b/.test(c) ||
+    /\bgit\s+clone\b/.test(c)
+  );
+}
+
 export function isBackgroundServerCommand(command: string): boolean {
   const c = command.trim().toLowerCase();
+  if (isPackageInstallCommand(c)) {
+    return false;
+  }
   return (
     /\b(http\.server|uvicorn|gunicorn|vite|next\s+dev|flask\s+run|manage\.py\s+runserver|nodemon|live-server|streamlit\s+run|gradio|hugo\s+server|jekyll\s+serve|ngrok|cloudflared|tail\s+-f|watch\s+)\b/.test(
       c
@@ -370,7 +384,8 @@ export function acceptTerminalCommand(
     }, 1200);
   }
 
-  // Unlock chat automatically for long-running/infinite commands or when shell integration is absent
+  // Unlock chat automatically for long-running/infinite commands, but keep locked while installing packages
+  const isInstallCmd = isPackageInstallCommand(entry.command);
   if (!isServer) {
     setTimeout(() => {
       const stillPending = activeTerminalRuns.get(terminal);
@@ -391,7 +406,7 @@ export function acceptTerminalCommand(
           urls: entry.urls || [],
           timestamp: Date.now(),
         });
-      } else if (!stillPending.backgroundNotified) {
+      } else if (!isInstallCmd && !stillPending.backgroundNotified) {
         stillPending.backgroundNotified = true;
         stillPending.onBackground?.({
           cmdId: entry.id,
