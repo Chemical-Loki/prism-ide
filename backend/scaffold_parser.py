@@ -10,7 +10,7 @@ FILE_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 CMD_BLOCK_RE = re.compile(
-    r"(?:<{1,3}PRISM_(?:CMD|TERMINAL)>{1,3}|(?:^|\n)>{2,3})[ \t]*(?:\r?\n)?(.*?)(?:<{1,3}END_PRISM_(?:CMD|TERMINAL)>{1,3}|$)",
+    r"(?:<{1,3}PRISM_(?:CMD|TERMINAL)>{1,3}|(?:^|\n)>{2,3})[ \t]*(?:\r?\n)?(.*?)(?:<{1,3}(?:END_)?PRISM_(?:CMD|TERMINAL)>{1,3}|$)",
     re.DOTALL,
 )
 SHELL_FENCE_RE = re.compile(
@@ -84,7 +84,12 @@ def extract_terminal_commands(raw_response: str) -> list[str]:
                 .replace("\\_", "_")
                 .replace("\\&", "&")
             )
-            if not cleaned or cleaned.startswith("#") or cleaned.startswith("```"):
+            if (
+                not cleaned
+                or cleaned.startswith("#")
+                or cleaned.startswith("```")
+                or re.match(r"^<{1,3}(?:END_)?PRISM_[A-Z_]+[^>]*>{0,3}$", cleaned)
+            ):
                 continue
             if cleaned.startswith("$ "):
                 cleaned = cleaned[2:].strip()

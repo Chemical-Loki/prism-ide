@@ -427,3 +427,9 @@ def test_extract_untagged_shell_assignments_and_bracket_tests():
     # Ensure Python assignments are NOT misclassified as shell commands
     python_snippet = "```\nx = 1\ny = 2\n```"
     assert extract_terminal_commands(python_snippet) == []
+
+    # Gemini Web sometimes closes <<<PRISM_CMD>>> with <<<PRISM_CMD>>> instead of <<<END_PRISM_CMD>>>
+    dup_tag = "<<<PRISM_CMD>>>\npython3 -m venv .venv && source .venv/bin/activate && pip install -r reqs.txt\n<<<PRISM_CMD>>>"
+    assert extract_terminal_commands(dup_tag) == [
+        "python3 -m venv .venv && source .venv/bin/activate && pip install -r reqs.txt"
+    ]

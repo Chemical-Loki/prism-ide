@@ -321,8 +321,17 @@ function buildProposedDocumentText(
   targetSymbol?: string
 ): string | null {
   const originalText = originalDoc.getText().replace(/\r\n/g, '\n');
-  const proposed = extracted.code;
+  let proposed = extracted.code;
   const origLines = originalText.split('\n');
+
+  const isHtmlDoc =
+    originalDoc.languageId === 'html' || /\.(?:html?|htm)$/i.test(originalDoc.fileName);
+  if (isHtmlDoc && /\/\*\s*\.\.\.\s*\d+\s+CSS lines omitted\s*\.\.\.\s*\*\//i.test(proposed)) {
+    const origStyleMatch = originalText.match(/<style\b[^>]*>[\s\S]*?<\/style>/i);
+    if (origStyleMatch) {
+      proposed = proposed.replace(/<style\b[^>]*>[\s\S]*?<\/style>/i, () => origStyleMatch[0]);
+    }
+  }
   const propLines = proposed.split('\n');
 
   if (
@@ -385,8 +394,6 @@ function buildProposedDocumentText(
   }
 
   // Safely merge partial <script>/<style> or JS additions into an existing HTML document instead of wiping it out
-  const isHtmlDoc =
-    originalDoc.languageId === 'html' || /\.(?:html?|htm)$/i.test(originalDoc.fileName);
   if (isHtmlDoc && /<\/body>|<\/html>/i.test(originalText) && !/<(?:!doctype|html)\b/i.test(proposed)) {
     const wrappedBlock =
       /<script[\s>]|<style[\s>]/i.test(proposed)
