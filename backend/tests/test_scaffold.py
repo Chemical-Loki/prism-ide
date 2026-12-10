@@ -207,3 +207,39 @@ def test_extract_terminal_commands_for_all_providers():
 
     untagged_cli = "Run your script:\n```\npython main.py\n```"
     assert extract_terminal_commands(untagged_cli) == ["python main.py"]
+
+
+def test_extract_venv_install_commands_chains_stateful_lines_and_skips_opposite_os():
+    from prompt_builder import build_assembled_prompt
+    from scaffold_parser import extract_terminal_commands
+
+    assembled = build_assembled_prompt(
+        user_prompt="use the python_dependencies.txt to install the requied packages and make sure that the packages are installed in a virtual environment",
+        sliced_payload={"sliced_code": "", "sliced_tokens": 0},
+        filename="python_dependencies.txt",
+        task_type="general",
+    )
+    assert "[CMD FORMAT]" in assembled["assembled_prompt"]
+
+    gemini_web_style = (
+        "Create and activate a virtual environment:\n\n"
+        "```\n"
+        "python3 -m venv .venv\n"
+        "source .venv/bin/activate\n"
+        "pip install --upgrade pip\n"
+        "pip install -r python_dependencies.txt\n"
+        "```\n\n"
+        "On Windows (PowerShell):\n\n"
+        "```\n"
+        "python -m venv .venv\n"
+        ".\\.venv\\Scripts\\Activate.ps1\n"
+        "pip install --upgrade pip\n"
+        "pip install -r python_dependencies.txt\n"
+        "```\n"
+    )
+    cmds = extract_terminal_commands(gemini_web_style)
+    assert len(cmds) == 1
+    assert "python3 -m venv .venv" in cmds[0]
+    assert "source .venv/bin/activate" in cmds[0]
+    assert "pip install -r python_dependencies.txt" in cmds[0]
+    assert " && " in cmds[0]

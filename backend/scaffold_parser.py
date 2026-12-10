@@ -1,6 +1,7 @@
 import json
 import posixpath
 import re
+import sys
 from typing import Any
 
 META_BLOCK_RE = re.compile(r"<<<PRISM_META>>>(.*?)<<<END_PRISM_META>>>", re.DOTALL)
@@ -18,8 +19,28 @@ SHELL_FENCE_RE = re.compile(
 )
 UNTAGGED_FENCE_RE = re.compile(r"```(?:text|txt)?[ \t]*\r?\n([\s\S]*?)```", re.IGNORECASE)
 CLI_LINE_RE = re.compile(
-    r"^(?:\$\s+|>\s+)?(?:python3?|py|pytest|pip3?|npm|npx|yarn|pnpm|node|uvicorn|flask|go\s+run|cargo\s+run|javac?|gcc|g\+\+|make|git|cd|bash|sh)\b"
+    r"^(?:\$\s+|>\s+)?(?:"
+    r"python3?|py|pytest|pip3?|uv|poetry|conda|"
+    r"npm|npx|yarn|pnpm|bun|node|uvicorn|flask|"
+    r"go\s+run|cargo\s+run|javac?|gcc|g\+\+|make|git|"
+    r"cd|mkdir|rm|cp|mv|touch|chmod|curl|wget|docker|"
+    r"source|\.\s+[^\s]+|export|unset|bash|sh|"
+    r"\.\\[^\s]+(?:Activate\.ps1|activate(?:\.bat)?)"
+    r")\b",
+    re.IGNORECASE,
 )
+_STATEFUL_LINE_RE = re.compile(
+    r"^(?:source\s+|\.\s+|cd\s+|export\s+|unset\s+|conda\s+activate\b|.*(?:Activate\.ps1|bin/activate|Scripts\\activate|-m\s+venv\b|\bvirtualenv\b))",
+    re.IGNORECASE,
+)
+_WIN_ONLY_BLOCK_RE = re.compile(r"Activate\.ps1|Scripts\\activate|\bpowershell\b", re.IGNORECASE)
+_POSIX_ONLY_BLOCK_RE = re.compile(r"(?:^|\n)\s*(?:source\s+|\.\s+)[^\n]*(?:/bin/activate|venv)", re.IGNORECASE)
+
+
+def _is_opposite_os_block(block: str) -> bool:
+    if sys.platform == "win32":
+        return bool(_POSIX_ONLY_BLOCK_RE.search(block)) and not _WIN_ONLY_BLOCK_RE.search(block)
+    return bool(_WIN_ONLY_BLOCK_RE.search(block)) and not _POSIX_ONLY_BLOCK_RE.search(block)
 
 
 def extract_terminal_commands(raw_response: str) -> list[str]:
@@ -30,24 +51,27 @@ def extract_terminal_commands(raw_response: str) -> list[str]:
 
     raw_blocks = CMD_BLOCK_RE.findall(text)
     if not raw_blocks:
-        # Ignore shell blocks that actually wrap delimiter manifests
+        # Ignore shell blocks that actually wrap delimiter manifests or target the opposite OS
         raw_blocks = [
             b
             for b in SHELL_FENCE_RE.findall(text)
-            if "<<<PRISM_FILE:" not in b and "<<<PRISM_META>>>" not in b
+            if "<<<PRISM_FILE:" not in b
+            and "<<<PRISM_META>>>" not in b
+            and not _is_opposite_os_block(b)
         ]
     if not raw_blocks:
         # Handle models that emit untagged/text fences containing only CLI runner lines
         for b in UNTAGGED_FENCE_RE.findall(text):
-            if "<<<PRISM_FILE:" in b or "<<<PRISM_META>>>" in b:
+            if "<<<PRISM_FILE:" in b or "<<<PRISM_META>>>" in b or _is_opposite_os_block(b):
                 continue
             cand_lines = [l.strip() for l in b.splitlines() if l.strip() and not l.strip().startswith("#")]
-            if 1 <= len(cand_lines) <= 6 and all(CLI_LINE_RE.match(l) for l in cand_lines):
+            if 1 <= len(cand_lines) <= 8 and all(CLI_LINE_RE.match(l) for l in cand_lines):
                 raw_blocks.append(b)
 
     commands: list[str] = []
     seen: set[str] = set()
     for block in raw_blocks:
+        block_lines: list[str] = []
         for line in block.splitlines():
             cleaned = line.strip()
             if not cleaned or cleaned.startswith("#"):
@@ -56,9 +80,22 @@ def extract_terminal_commands(raw_response: str) -> list[str]:
                 cleaned = cleaned[2:].strip()
             elif cleaned.startswith("> "):
                 cleaned = cleaned[2:].strip()
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                commands.append(cleaned)
+            if cleaned:
+                block_lines.append(cleaned)
+
+        if not block_lines:
+            continue
+
+        if len(block_lines) > 1 and any(_STATEFUL_LINE_RE.match(l) for l in block_lines):
+            chained = " && ".join(block_lines)
+            if chained not in seen:
+                seen.add(chained)
+                commands.append(chained)
+        else:
+            for cleaned in block_lines:
+                if cleaned not in seen:
+                    seen.add(cleaned)
+                    commands.append(cleaned)
     return commands
 
 

@@ -100,12 +100,12 @@ def build_assembled_prompt(
         )
 
     if re.search(
-        r"\b(run|execute|terminal|shell|command|cli|pip\s+install|npm\s+install|pytest|uvicorn|npm\s+run|git\s+)\b",
+        r"\b(run|execute|terminal|shell|command|cli|install|setup|venv|virtual\s+env(?:ironment)?|requirements|dependencies|packages|pip\s+install|npm\s+install|pytest|uvicorn|npm\s+run|git\s+)\b",
         user_prompt,
         re.I,
     ):
         sections.append(
-            "[CMD FORMAT] Output runnable command(s) inside <<<PRISM_CMD>>> ... <<<END_PRISM_CMD>>> (skip code rewrites if no edits are needed)."
+            "[CMD FORMAT] Output runnable shell command(s) for the current OS (chain stateful steps like venv activation or cd with &&) inside <<<PRISM_CMD>>> ... <<<END_PRISM_CMD>>> (skip code rewrites if no edits are needed)."
         )
 
     # Attach cross-file caller/callee context if a stderr traceback was supplied
