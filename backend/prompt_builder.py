@@ -87,13 +87,7 @@ def build_assembled_prompt(
     parts = [p for p in raw_norm.split("/") if p]
     display_ctx = "/".join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else "file.py")
 
-    sections = [
-        f"[TASK: {normalized_task.upper()}] {directive}",
-        f"[CONTEXT: {display_ctx} | Symbol: {target_symbol} | Mode: {mode}]",
-        f"```\n{sliced_code}\n```",
-    ]
-
-    if (
+    use_edit_format = bool(
         sliced_code.strip()
         and normalized_task in ("general", "fix_error", "refactor")
         and re.search(
@@ -105,7 +99,17 @@ def build_assembled_prompt(
             raw_norm.lower().endswith((".html", ".htm", ".css", ".jsx", ".tsx", ".vue", ".svelte"))
             or target_symbol in ("FILE_SCOPE", "FULL_FILE", "FILE_OUTLINE")
         )
-    ):
+    )
+    if use_edit_format and normalized_task == "general":
+        directive = "Apply the requested change using the provided AST code context."
+
+    sections = [
+        f"[TASK: {normalized_task.upper()}] {directive}",
+        f"[CONTEXT: {display_ctx} | Symbol: {target_symbol} | Mode: {mode}]",
+        f"```\n{sliced_code}\n```",
+    ]
+
+    if use_edit_format:
         sections.append(
             "[EDIT FORMAT] Do NOT output a bare partial snippet that omits existing code. "
             "Return EITHER a unified diff (```diff with @@ hunks) OR the COMPLETE updated file preserving all existing HTML/code."

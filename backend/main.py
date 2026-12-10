@@ -319,10 +319,20 @@ def health_check():
     }
 
 
+_VALID_GEMINI_LABEL_RE = re.compile(
+    r"\b(?:gemini|flash|pro|thinking|fast|deep|auto|reasoning|experimental|hydrogen|carbon|neon|\d+\.\d+)\b",
+    re.IGNORECASE,
+)
+
+
 @app.post("/bridge/capabilities", operation_id="register_bridge_capabilities")
 def register_bridge_capabilities(payload: BridgeCapabilitiesPayload):
     global AVAILABLE_GEMINI_MODELS
-    AVAILABLE_GEMINI_MODELS = payload.models
+    AVAILABLE_GEMINI_MODELS = [
+        m for m in payload.models
+        if _VALID_GEMINI_LABEL_RE.search(m.label)
+        and not re.search(r"\b(share|export|pin|rename|delete|drafts|modify)\b", m.label, re.IGNORECASE)
+    ]
     return {"status": "registered", "count": len(AVAILABLE_GEMINI_MODELS)}
 
 

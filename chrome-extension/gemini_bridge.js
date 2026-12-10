@@ -34,7 +34,10 @@ function findPromptEditor() {
   return (
     document.querySelector('div.ql-editor[contenteditable="true"]') ||
     document.querySelector('rich-textarea div[contenteditable="true"]') ||
-    document.querySelector('div[contenteditable="true"][role="textbox"]')
+    document.querySelector('rich-textarea [contenteditable="true"]') ||
+    document.querySelector('div[contenteditable="true"][aria-label*="prompt" i]') ||
+    document.querySelector('div[contenteditable="true"][role="textbox"]') ||
+    document.querySelector('textarea[aria-label*="prompt" i]')
   );
 }
 
@@ -53,9 +56,13 @@ function findModelPickerButton() {
     document.querySelector('button[aria-label*="model" i]') ||
     document.querySelector('[data-test-id="bard-mode-menu-button"]') ||
     document.querySelector(".model-picker-button") ||
-    [...document.querySelectorAll('button[aria-haspopup="menu"]')].find(
-      (btn) => !/upload|tools|menu|settings/i.test(btn.getAttribute("aria-label") || "")
-    )
+    [...document.querySelectorAll('button[aria-haspopup="menu"]')].find((btn) => {
+      const lbl = `${btn.getAttribute("aria-label") || ""} ${btn.textContent || ""}`.trim();
+      if (/upload|tools|menu|settings|share|export|conversation|options|more|account|profile|help|history/i.test(lbl)) {
+        return false;
+      }
+      return /\b(gemini|flash|pro|thinking|fast|deep|model|mode|\d+\.\d+)\b/i.test(lbl);
+    })
   );
 }
 
@@ -102,7 +109,8 @@ async function readDropdownOptions(openMenu = true) {
       if (
         item.label.length === 0 ||
         item.label.length >= 40 ||
-        /upload|drive|photos|image|canvas|deep research/i.test(item.label)
+        !/\b(gemini|flash|pro|thinking|fast|deep|auto|reasoning|experimental|hydrogen|carbon|neon|\d+\.\d+)\b/i.test(item.label) ||
+        /upload|drive|photos|image|canvas|deep research|share|export|pin|rename|delete|drafts|modify/i.test(item.label)
       ) {
         return false;
       }
