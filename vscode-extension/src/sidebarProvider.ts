@@ -342,7 +342,11 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
         if (mode === 'api_direct') {
           const k = await this.extensionContext.secrets.get(SECRET_API_KEY);
           if (!k) {
-            vscode.window.showWarningMessage('PrismIDE: Add an API key first before switching to API mode.');
+            this.post({
+              type: 'apiKeyFeedback',
+              ok: false,
+              message: 'Paste an API key below and click Connect.',
+            });
             break;
           }
         }
@@ -1859,6 +1863,18 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   const cacheList = document.getElementById('cacheList');
   const logsList = document.getElementById('logsList');
   let activeLogFilter = 'all';
+  let drawerTab = null;
+
+  function syncDrawerTab(tab) {
+    const active = tab || providerMode || 'gemini_web';
+    document.querySelectorAll('#providerSeg [data-pmode]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.pmode === active);
+    });
+    document.getElementById('geminiWebHint').style.display = active === 'gemini_web' ? 'block' : 'none';
+    document.getElementById('apiKeySection').style.display = active === 'api_direct' ? 'block' : 'none';
+    document.getElementById('ollamaInstalledSection').style.display = active === 'ollama_local' ? 'block' : 'none';
+    document.getElementById('ollamaCatalogSection').style.display = active === 'ollama_local' ? 'block' : 'none';
+  }
   const apiKeyInput = document.getElementById('apiKeyInput');
   const apiDetectedBadge = document.getElementById('apiDetectedBadge');
   const removeApiKeyBtn = document.getElementById('removeApiKeyBtn');
@@ -2183,6 +2199,8 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
   modelsToggle.addEventListener('click', () => {
     const willOpen = !modelsDrawer.classList.contains('open');
     if (willOpen) {
+      drawerTab = null;
+      syncDrawerTab(providerMode);
       cacheDrawer.classList.remove('open');
       cacheToggle.classList.remove('active');
       logsDrawer.classList.remove('open');
@@ -2195,7 +2213,13 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
 
   document.getElementById('providerSeg').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-pmode]');
-    if (btn) vscode.postMessage({ type: 'setProviderMode', mode: btn.dataset.pmode });
+    if (!btn) return;
+    drawerTab = btn.dataset.pmode;
+    syncDrawerTab(drawerTab);
+    if (drawerTab === 'api_direct') {
+      setTimeout(() => apiKeyInput.focus(), 40);
+    }
+    vscode.postMessage({ type: 'setProviderMode', mode: btn.dataset.pmode });
   });
 
   document.getElementById('quantPills').addEventListener('click', (e) => {
@@ -2458,13 +2482,10 @@ export class PrismSidebarProvider implements vscode.WebviewViewProvider, vscode.
       providerMode = msg.providerMode || 'gemini_web';
       activeOllamaModel = msg.ollamaModel || 'qwen2.5-coder:7b';
 
-      document.querySelectorAll('#providerSeg [data-pmode]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.pmode === providerMode);
-      });
-      document.getElementById('geminiWebHint').style.display = providerMode === 'gemini_web' ? 'block' : 'none';
-      document.getElementById('apiKeySection').style.display = providerMode === 'api_direct' ? 'block' : 'none';
-      document.getElementById('ollamaInstalledSection').style.display = providerMode === 'ollama_local' ? 'block' : 'none';
-      document.getElementById('ollamaCatalogSection').style.display = providerMode === 'ollama_local' ? 'block' : 'none';
+      if (providerMode === 'api_direct') {
+        drawerTab = 'api_direct';
+      }
+      syncDrawerTab(drawerTab || providerMode);
 
       if (providerMode === 'ollama_local') {
         modelsToggle.textContent = 'Ollama: ' + activeOllamaModel.split(':')[0];
