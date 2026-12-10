@@ -50,6 +50,9 @@ const activeTerminalRuns = new Map<
 >();
 let shellListenerRegistered = false;
 let terminalCounter = 0;
+let currentTerminal: vscode.Terminal | null = null;
+let currentTerminalCwd = '';
+const busyTerminals = new Set<vscode.Terminal>();
 
 export function isBackgroundServerCommand(command: string): boolean {
   const c = command.trim().toLowerCase();
@@ -112,6 +115,11 @@ function ensureShellIntegrationListener(): void {
   shellListenerRegistered = true;
 
   vscode.window.onDidCloseTerminal((closedTerminal) => {
+    busyTerminals.delete(closedTerminal);
+    if (currentTerminal === closedTerminal) {
+      currentTerminal = null;
+      currentTerminalCwd = '';
+    }
     const meta = activeTerminalRuns.get(closedTerminal);
     if (!meta) {
       return;
@@ -133,11 +141,23 @@ function ensureShellIntegrationListener(): void {
     }
   });
 
+  const onDidStart = (vscode.window as any).onDidStartTerminalShellExecution;
+  if (typeof onDidStart === 'function') {
+    onDidStart((event: any) => {
+      if (event?.terminal) {
+        busyTerminals.add(event.terminal);
+      }
+    });
+  }
+
   const onDidEnd = (vscode.window as any).onDidEndTerminalShellExecution;
   if (typeof onDidEnd !== 'function') {
     return;
   }
   onDidEnd(async (event: any) => {
+    if (event?.terminal) {
+      busyTerminals.delete(event.terminal);
+    }
     const meta = activeTerminalRuns.get(event.terminal);
     if (!meta) {
       return;
@@ -174,15 +194,27 @@ function ensureShellIntegrationListener(): void {
   });
 }
 
-function createFreshTerminal(label: string, cwd: string): vscode.Terminal {
+function getOrCreateAvailableTerminal(label: string, cwd: string): vscode.Terminal {
   ensureShellIntegrationListener();
+  const targetCwd = cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+  if (
+    currentTerminal &&
+    vscode.window.terminals.includes(currentTerminal) &&
+    currentTerminalCwd === targetCwd &&
+    !activeTerminalRuns.has(currentTerminal) &&
+    !busyTerminals.has(currentTerminal)
+  ) {
+    return currentTerminal;
+  }
   terminalCounter += 1;
   const baseName = label.trim() || 'PrismIDE';
   const name = terminalCounter === 1 ? baseName : `${baseName} #${terminalCounter}`;
-  return vscode.window.createTerminal({
+  currentTerminal = vscode.window.createTerminal({
     name,
-    cwd: cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+    cwd: targetCwd || undefined,
   });
+  currentTerminalCwd = targetCwd;
+  return currentTerminal;
 }
 
 export function getLastTerminalExecution(): TerminalExecutionResult | null {
@@ -222,7 +254,7 @@ export function acceptTerminalCommand(
   }
   entry.status = 'accepted';
   const isServer = Boolean(entry.isServer);
-  const terminal = createFreshTerminal(entry.label, entry.cwd);
+  const terminal = getOrCreateAvailableTerminal(entry.label, entry.cwd);
   activeTerminalRuns.set(terminal, {
     cmdId: entry.id,
     command: entry.command,
