@@ -394,3 +394,36 @@ def test_html_slicing_preserves_body_and_script_while_compacting_style():
     assert "<div id='chatBox'></div>" in res["sliced_code"]
     assert "const chatHistory = [];" in res["sliced_code"]
     assert "CSS lines omitted" in res["sliced_code"]
+
+
+def test_extract_untagged_shell_assignments_and_bracket_tests():
+    from scaffold_parser import extract_terminal_commands
+
+    untagged_var_script = (
+        "Setup:\n```\n"
+        "PY_BIN=$(command -v python3.12 || command -v python3)\n"
+        "\"$PY_BIN\" -m venv .venv\n"
+        "source .venv/bin/activate\n"
+        "pip install -r python_dependencies.txt\n"
+        "```"
+    )
+    cmds1 = extract_terminal_commands(untagged_var_script)
+    assert len(cmds1) == 1
+    assert "PY_BIN=" in cmds1[0]
+    assert "pip install -r python_dependencies.txt" in cmds1[0]
+
+    bracket_script = (
+        "Run:\n```\n"
+        "[ -d .venv ] || python3 -m venv .venv\n"
+        "source .venv/bin/activate\n"
+        "python app.py\n"
+        "```"
+    )
+    cmds2 = extract_terminal_commands(bracket_script)
+    assert len(cmds2) == 1
+    assert "[ -d .venv ]" in cmds2[0]
+    assert "python app.py" in cmds2[0]
+
+    # Ensure Python assignments are NOT misclassified as shell commands
+    python_snippet = "```\nx = 1\ny = 2\n```"
+    assert extract_terminal_commands(python_snippet) == []

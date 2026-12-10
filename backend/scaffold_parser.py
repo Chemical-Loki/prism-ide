@@ -20,17 +20,21 @@ SHELL_FENCE_RE = re.compile(
 UNTAGGED_FENCE_RE = re.compile(r"```(?:text|txt)?[ \t]*\r?\n([\s\S]*?)```", re.IGNORECASE)
 CLI_LINE_RE = re.compile(
     r"^(?:\$\s+|>\s+)?(?:"
-    r"python3?|py|pytest|pip3?|uv|poetry|conda|"
+    r"(?:python3?|py|pytest|pip3?|uv|poetry|conda|"
     r"npm|npx|yarn|pnpm|bun|node|uvicorn|flask|"
     r"go\s+run|cargo\s+run|javac?|gcc|g\+\+|make|git|"
-    r"cd|mkdir|rm|cp|mv|touch|chmod|curl|wget|docker|echo|printf|"
-    r"source|\.\s+[^\s]+|export|unset|bash|sh|"
-    r"\.\\[^\s]+(?:Activate\.ps1|activate(?:\.bat)?)"
-    r")\b",
+    r"cd|mkdir|rm|cp|mv|touch|chmod|curl|wget|docker|echo|printf|which|env|"
+    r"command\s+-v|test|source|export|unset|bash|sh)\b|"
+    r"\.\s+[^\s]+|"
+    r"\[\s+(?:!\s+)?-[a-zA-Z]\s+[^\]]+\]|"
+    r"\"?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?\"?(?:\s|$)|"
+    r"[A-Za-z_][A-Za-z0-9_]*=\S|"
+    r"\.\\[^\s]+(?:Activate\.ps1|activate(?:\.bat)?)\b"
+    r")",
     re.IGNORECASE,
 )
 _STATEFUL_LINE_RE = re.compile(
-    r"^(?:source\s+|\.\s+|cd\s+|export\s+|unset\s+|conda\s+activate\b|.*(?:Activate\.ps1|bin/activate|Scripts\\activate|-m\s+venv\b|\bvirtualenv\b))",
+    r"^(?:source\s+|\.\s+|cd\s+|export\s+|unset\s+|conda\s+activate\b|[A-Za-z_][A-Za-z0-9_]*=\S|\[\s+(?:!\s+)?-[a-zA-Z]\s+|test\s+|.*(?:Activate\.ps1|bin/activate|Scripts\\activate|-m\s+venv\b|\bvirtualenv\b))",
     re.IGNORECASE,
 )
 _WIN_ONLY_BLOCK_RE = re.compile(r"Activate\.ps1|Scripts\\activate|\bpowershell\b", re.IGNORECASE)
