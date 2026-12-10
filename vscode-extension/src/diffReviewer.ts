@@ -277,9 +277,11 @@ function buildProposedDocumentText(
   editor: vscode.TextEditor | undefined,
   extracted: ExtractedCodeBlock,
   targetSymbol?: string
-): string {
+): string | null {
   const originalText = originalDoc.getText().replace(/\r\n/g, '\n');
   const proposed = extracted.code;
+  const origLines = originalText.split('\n');
+  const propLines = proposed.split('\n');
 
   if (
     extracted.lang === 'diff' ||
@@ -304,14 +306,13 @@ function buildProposedDocumentText(
 
   if (
     targetSymbol &&
-    !['FULL_FILE', 'FILE_OUTLINE', 'PROJECT_SCAFFOLD'].includes(targetSymbol) &&
+    !['FULL_FILE', 'FILE_OUTLINE', 'PROJECT_SCAFFOLD', 'FILE_SCOPE'].includes(targetSymbol) &&
     !targetSymbol.startsWith('lines_')
   ) {
-    const origLines = originalText.split('\n');
     const symbolMentionedInProposal = new RegExp(`\\b${escapeRegExp(targetSymbol)}\\b`).test(proposed);
     const looksLikePartialBlock =
       symbolMentionedInProposal &&
-      proposed.split('\n').length < origLines.length * 0.85 &&
+      propLines.length < origLines.length * 0.85 &&
       !/^(?:import\s|from\s|package\s|#include\s)/m.test(proposed);
 
     if (looksLikePartialBlock) {
@@ -324,7 +325,6 @@ function buildProposedDocumentText(
         const [startIdx, endIdx] = range;
         const origIndentMatch = origLines[startIdx].match(/^(\s*)/);
         const origIndent = origIndentMatch ? origIndentMatch[1] : '';
-        const propLines = proposed.split('\n');
         const propFirstIndent = (propLines[0].match(/^(\s*)/) || ['', ''])[1];
 
         const reindented =
@@ -340,6 +340,50 @@ function buildProposedDocumentText(
         return updatedLines.join('\n');
       }
     }
+  }
+
+  // Safely merge partial <script>/<style> or JS additions into an existing HTML document instead of wiping it out
+  const isHtmlDoc =
+    originalDoc.languageId === 'html' || /\.(?:html?|htm)$/i.test(originalDoc.fileName);
+  if (isHtmlDoc && /<\/body>|<\/html>/i.test(originalText) && !/<(?:!doctype|html)\b/i.test(proposed)) {
+    const wrappedBlock =
+      /<script[\s>]|<style[\s>]/i.test(proposed)
+        ? proposed
+        : ['javascript', 'js', ''].includes(extracted.lang) &&
+            /\b(?:function|const|let|var|document|window|localStorage)\b/.test(proposed)
+          ? `<script>\n${proposed}\n</script>`
+          : null;
+
+    if (wrappedBlock) {
+      if (/<\/body>/i.test(originalText)) {
+        return originalText.replace(/<\/body>/i, `${wrappedBlock}\n</body>`);
+      }
+      if (/<\/html>/i.test(originalText)) {
+        return originalText.replace(/<\/html>/i, `${wrappedBlock}\n</html>`);
+      }
+    }
+  }
+
+  // Try matching a single top-level symbol defined inside the proposal when targetSymbol is FILE_SCOPE/FULL_FILE
+  const defMatch = proposed.match(/^(?:async\s+)?(?:def|class|function)\s+([A-Za-z_]\w*)/m);
+  if (defMatch && propLines.length < origLines.length * 0.75) {
+    const inferredRange =
+      originalDoc.languageId === 'python'
+        ? findPythonSymbolRange(origLines, defMatch[1])
+        : findBraceSymbolRange(origLines, defMatch[1]);
+    if (inferredRange) {
+      const [startIdx, endIdx] = inferredRange;
+      return [
+        ...origLines.slice(0, startIdx),
+        ...propLines,
+        ...origLines.slice(endIdx + 1),
+      ].join('\n');
+    }
+  }
+
+  // Guard against wiping out an existing file with a short/partial snippet
+  if (origLines.length > 20 && propLines.length < origLines.length * 0.45) {
+    return null;
   }
 
   return proposed;
@@ -435,7 +479,7 @@ export async function stageDiffProposal(
     const normalizedOriginal = originalText.replace(/\r\n/g, '\n');
     const proposedFullText = buildProposedDocumentText(existingDoc, editor, extracted, targetSymbol);
 
-    if (proposedFullText === normalizedOriginal) {
+    if (proposedFullText === null || proposedFullText === normalizedOriginal) {
       return null;
     }
 

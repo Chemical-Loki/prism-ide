@@ -365,3 +365,15 @@ def test_all_three_providers_terminal_and_empty_workspace_handling(monkeypatch):
     assert res_api.status_code == 200
     assert attempts["count"] == 2
     assert res_api.json()["terminal_commands"] == ["uvicorn main:app"]
+
+
+def test_edit_format_guard_included_for_html_feature_additions():
+    from prompt_builder import build_assembled_prompt
+
+    assembled = build_assembled_prompt(
+        user_prompt="add a feature so chat is not gone when the webpage is changed",
+        sliced_payload={"sliced_code": "<html><body><div id='chat'></div></body></html>", "target_symbol": "FILE_SCOPE", "mode": "file_outline", "sliced_tokens": 20},
+        filename="/tmp/proj/templates/index.html",
+        task_type="general",
+    )
+    assert "[EDIT FORMAT]" in assembled["assembled_prompt"]

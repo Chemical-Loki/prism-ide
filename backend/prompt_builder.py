@@ -93,6 +93,24 @@ def build_assembled_prompt(
         f"```\n{sliced_code}\n```",
     ]
 
+    if (
+        sliced_code.strip()
+        and normalized_task in ("general", "fix_error", "refactor")
+        and re.search(
+            r"\b(add|feature|edit|modify|change|update|fix|refactor|rewrite|implement|insert|persist|keep)\b",
+            user_prompt,
+            re.I,
+        )
+        and (
+            raw_norm.lower().endswith((".html", ".htm", ".css", ".jsx", ".tsx", ".vue", ".svelte"))
+            or target_symbol in ("FILE_SCOPE", "FULL_FILE", "FILE_OUTLINE")
+        )
+    ):
+        sections.append(
+            "[EDIT FORMAT] Do NOT output a bare partial snippet that omits existing code. "
+            "Return EITHER a unified diff (```diff with @@ hunks) OR the COMPLETE updated file preserving all existing HTML/code."
+        )
+
     if re.search(
         r"\b(\d+|two|three|four|five|multiple|both|separate)\s+files?\b|imports?\s+the\s+other|\b(create|make|add|generate|write)\s+(?:a\s+)?(?:new\s+|separate\s+)?file\b",
         user_prompt,
